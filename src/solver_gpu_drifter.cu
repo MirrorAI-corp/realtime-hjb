@@ -2,10 +2,8 @@
 // Copyright 2026 Mirror AI, Corp.
 
 #include "hjb/solver_gpu_drifter.hpp"
-#include "detail/value_postproc.cuh"
 #include "detail/weno5.cuh"
 #include <cuda_runtime.h>
-#include <cub/cub.cuh>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,108 +22,13 @@ namespace gpu {
 } while(0)
 
 // ----- Per-dimension 1D ghost fill (templated) -----
-template <typename T>
-__global__ void pad0_drifter_kernel_t(const T* data, T* padded,
-                                       int Nx, int Ny, int gw, int bdry) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int pNx = Nx + 2 * gw;
-    if (tid >= pNx * Ny) return;
-    int pi = tid / Ny; int j = tid % Ny;
-    int ii = pi - gw;
-    if (ii >= 0 && ii < Nx) {
-        padded[pi * Ny + j] = data[ii * Ny + j];
-    } else if (ii < 0) {
-        int g = -ii - 1;
-        if (bdry == 0) {
-            T v0 = data[0 * Ny + j];
-            T v1 = data[1 * Ny + j];
-            padded[pi * Ny + j] = v0 - T(g + 1) * (v1 - v0);
-        } else {
-            int src = ((Nx - 1 - g) % Nx + Nx) % Nx;
-            padded[pi * Ny + j] = data[src * Ny + j];
-        }
-    } else {
-        int g = ii - Nx;
-        if (bdry == 0) {
-            T vn1 = data[(Nx - 1) * Ny + j];
-            T vn2 = data[(Nx - 2) * Ny + j];
-            padded[pi * Ny + j] = vn1 + T(g + 1) * (vn1 - vn2);
-        } else {
-            int src = g % Nx;
-            padded[pi * Ny + j] = data[src * Ny + j];
-        }
-    }
-}
 
-template <typename T>
-__global__ void pad1_drifter_kernel_t(const T* data, T* padded,
-                                       int Nx, int Ny, int gw, int bdry) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int pNy = Ny + 2 * gw;
-    if (tid >= Nx * pNy) return;
-    int i = tid / pNy; int pj = tid % pNy;
-    int jj = pj - gw;
-    if (jj >= 0 && jj < Ny) {
-        padded[i * pNy + pj] = data[i * Ny + jj];
-    } else if (jj < 0) {
-        int g = -jj - 1;
-        if (bdry == 0) {
-            T v0 = data[i * Ny + 0];
-            T v1 = data[i * Ny + 1];
-            padded[i * pNy + pj] = v0 - T(g + 1) * (v1 - v0);
-        } else {
-            int src = ((Ny - 1 - g) % Ny + Ny) % Ny;
-            padded[i * pNy + pj] = data[i * Ny + src];
-        }
-    } else {
-        int g = jj - Ny;
-        if (bdry == 0) {
-            T vn1 = data[i * Ny + Ny - 1];
-            T vn2 = data[i * Ny + Ny - 2];
-            padded[i * pNy + pj] = vn1 + T(g + 1) * (vn1 - vn2);
-        } else {
-            int src = g % Ny;
-            padded[i * pNy + pj] = data[i * Ny + src];
-        }
-    }
-}
+
+
 
 // weno5_recon lives in detail/weno5.cuh.
 
-template <typename T>
-__global__ void lf_drifter_low_kernel_t(
-    const T* pad0, const T* pad1,
-    const T* flow_x, const T* flow_y,
-    T* rhs,
-    int Nx, int Ny, int gw,
-    T inv_dx0, T inv_dx1,
-    T alpha0, T alpha1,
-    T a_max, T b_max)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Nx * Ny) return;
-    int i = idx / Ny, j = idx % Ny;
 
-    int p0 = (i + gw) * Ny + j;
-    T dL0 = (pad0[p0] - pad0[p0 - Ny]) * inv_dx0;
-    T dR0 = (pad0[p0 + Ny] - pad0[p0]) * inv_dx0;
-
-    int pNy = Ny + 2 * gw;
-    int p1 = i * pNy + (j + gw);
-    T dL1 = (pad1[p1] - pad1[p1 - 1]) * inv_dx1;
-    T dR1 = (pad1[p1 + 1] - pad1[p1]) * inv_dx1;
-
-    T dc0 = T(0.5) * (dL0 + dR0);
-    T dc1 = T(0.5) * (dL1 + dR1);
-
-    T wx = flow_x[idx];
-    T wy = flow_y[idx];
-    T grad_norm = sqrt(dc0 * dc0 + dc1 * dc1 + T(1e-30));
-    T H_std = wx * dc0 + wy * dc1 + (b_max - a_max) * grad_norm;
-    T H = -H_std;
-    T diss = T(0.5) * (alpha0 * (dR0 - dL0) + alpha1 * (dR1 - dL1));
-    rhs[idx] = -H + diss;
-}
 
 // Fused first-order (Low-accuracy) drifter step: direct-fetch upwind
 // derivatives (no pad buffers) + drifter Hamiltonian + LLF dissipation +
@@ -175,53 +78,7 @@ __global__ void lf_drifter_low_fused_t(
     dst[idx] = v;
 }
 
-template <typename T>
-__global__ void lf_drifter_weno5_kernel_t(
-    const T* pad0, const T* pad1,
-    const T* flow_x, const T* flow_y,
-    T* rhs,
-    int Nx, int Ny, int gw,
-    T inv_dx0, T inv_dx1,
-    T alpha0, T alpha1,
-    T a_max, T b_max)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Nx * Ny) return;
-    int i = idx / Ny, j = idx % Ny;
 
-    int s0 = Ny;
-    int p0 = (i + gw) * s0 + j;
-    T v1 = (pad0[p0 - 2*s0] - pad0[p0 - 3*s0]) * inv_dx0;
-    T v2 = (pad0[p0 - s0]   - pad0[p0 - 2*s0]) * inv_dx0;
-    T v3 = (pad0[p0]        - pad0[p0 - s0])    * inv_dx0;
-    T v4 = (pad0[p0 + s0]   - pad0[p0])         * inv_dx0;
-    T v5 = (pad0[p0 + 2*s0] - pad0[p0 + s0])    * inv_dx0;
-    T dL0 = weno5_recon<T>(v1, v2, v3, v4, v5);
-    T w1 = (pad0[p0 + 3*s0] - pad0[p0 + 2*s0]) * inv_dx0;
-    T dR0 = weno5_recon<T>(w1, v5, v4, v3, v2);
-
-    int pNy = Ny + 2 * gw;
-    int p1 = i * pNy + (j + gw);
-    v1 = (pad1[p1-2] - pad1[p1-3]) * inv_dx1;
-    v2 = (pad1[p1-1] - pad1[p1-2]) * inv_dx1;
-    v3 = (pad1[p1]   - pad1[p1-1]) * inv_dx1;
-    v4 = (pad1[p1+1] - pad1[p1])   * inv_dx1;
-    v5 = (pad1[p1+2] - pad1[p1+1]) * inv_dx1;
-    T dL1 = weno5_recon<T>(v1, v2, v3, v4, v5);
-    w1 = (pad1[p1+3] - pad1[p1+2]) * inv_dx1;
-    T dR1 = weno5_recon<T>(w1, v5, v4, v3, v2);
-
-    T dc0 = T(0.5) * (dL0 + dR0);
-    T dc1 = T(0.5) * (dL1 + dR1);
-
-    T wx = flow_x[idx];
-    T wy = flow_y[idx];
-    T grad_norm = sqrt(dc0 * dc0 + dc1 * dc1 + T(1e-30));
-    T H_std = wx * dc0 + wy * dc1 + (b_max - a_max) * grad_norm;
-    T H = -H_std;
-    T diss = T(0.5) * (alpha0 * (dR0 - dL0) + alpha1 * (dR1 - dL1));
-    rhs[idx] = -H + diss;
-}
 
 // Fused per-RK3-stage drifter WENO5 kernel: direct-fetch stencil (no pads)
 // + Hamiltonian + LLF dissipation + RK stage combine + restrict/postproc/TTR
@@ -259,33 +116,12 @@ __global__ void lf_drifter_weno5_stage_t(
                               obstacle, target, ttr, restrict_update, t_now);
 }
 
-template <typename T>
-__global__ void euler_drifter_t(T* d, const T* o, const T* r, T dt, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) d[i] = o[i] + dt * r[i];
-}
-template <typename T>
-__global__ void rk3_s2_drifter_t(T* y2, const T* o, const T* y1, const T* r, T dt, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) y2[i] = T(0.75)*o[i] + T(0.25)*(y1[i] + dt*r[i]);
-}
-template <typename T>
-__global__ void rk3_s3_drifter_t(T* d, const T* o, const T* y2, const T* r, T dt, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) d[i] = (T(1)/T(3))*o[i] + (T(2)/T(3))*(y2[i] + dt*r[i]);
-}
-template <typename T>
-__global__ void restrict_drifter_t(T* d, const T* o, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) d[i] = fmin(d[i], o[i]);
-}
-template <typename T>
-__global__ void ttr_drifter_t(double* ttr, const T* o, const T* c, double t, double dt, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && isinf(ttr[i]) && c[i] <= T(0)) {
-        ttr[i] = (o[i] > T(0)) ? t + double(o[i]) / double(o[i] - c[i]) * dt : t;
-    }
-}
-template <typename T>
-__global__ void abs_kernel_t(const T* src, T* dst, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) dst[i] = fabs(src[i]);
-}
+
+
+
+
+
+
 
 // Voronoi label propagation. A cell gets a label ONLY when the front has
 // actually arrived (V <= 0).  Cells outside the front stay unlabeled so

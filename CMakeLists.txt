@@ -39,6 +39,7 @@ add_library(hjb STATIC
     src/core/array_nd.cpp
     src/io/npy_writer.cpp
     src/level_set/shapes.cpp
+    src/detail/validate.cpp
     src/solver_gpu.cu
     src/solver_gpu_3d.cu
     src/solver_gpu_4d.cu

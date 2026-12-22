@@ -10,6 +10,7 @@
 #include "core/grid.hpp"
 #include "core/array_nd.hpp"
 #include "options.hpp"
+#include "error.hpp"
 #include "level_set/shapes.hpp"
 #include "io/npy_writer.hpp"
 #include "solver_gpu.hpp"

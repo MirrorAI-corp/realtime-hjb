@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Mirror AI, Corp.
+
+#include "detail/validate.hpp"
+
+#include <cfloat>
+#include <climits>
+#include <cmath>
+#include <sstream>
+#include <stdexcept>
+
+namespace hjb {
+namespace detail {
+
+Validator::Validator(const char* solver, const Grid& grid, bool single_precision)
+    : solver_(solver), grid_(grid), max_abs_(single_precision ? double(FLT_MAX) : DBL_MAX) {}
+
+void Validator::fail(const std::string& message) const {
+    throw std::invalid_argument(std::string(solver_) + ": " + message);
+}
+
+void Validator::problem(int dim, const ArrayND& initial_data, const SolveOptions& opts,
+                        bool constraints_supported) const {
+    if (grid_.dim != dim)
+        fail("needs a " + std::to_string(dim) + "D grid, got " + std::to_string(grid_.dim) + "D");
+    long long total = 1;
+    for (int d = 0; d < dim; ++d) {
+        if (grid_.N[d] < 2 || !std::isfinite(grid_.min[d]) || !std::isfinite(grid_.dx[d]) || !(grid_.dx[d] > 0))
+            fail("the grid is not valid; build it with Grid::create");
+        total *= grid_.N[d];
+        // The kernels index cells with int and round the launch size up to a
+        // whole block of at most 256 threads.
+        if (total > INT_MAX - 256) fail("the grid has too many points for one solve");
+    }
+    if (total != grid_.total_points) fail("the grid is not valid; build it with Grid::create");
+
+    field("initial_data", initial_data.data(), std::size_t(initial_data.size()), std::size_t(total));
+
+    if (!std::isfinite(opts.tMax) || opts.tMax < 0)
+        fail("tMax must be finite and not negative, got " + std::to_string(opts.tMax));
+    if (!(opts.factorCFL > 0) || !(opts.factorCFL <= 1))
+        fail("factorCFL must be in (0, 1], got " + std::to_string(opts.factorCFL));
+
+    if (!constraints_supported && !(opts.obstacle_sdf.empty() && opts.target_sdf.empty()))
+        fail("obstacle_sdf and target_sdf are not supported by this solver (see docs/solvers.md)");
+    // An entry that never takes effect may be infinite: -inf means "no
+    // obstacle here", +inf "no target here".
+    constraint("obstacle_sdf", opts.obstacle_sdf, -1.0);
+    constraint("target_sdf", opts.target_sdf, +1.0);
+}
+
+void Validator::constraint(const char* name, const std::vector<double>& data, double unused_sign) const {
+    if (data.empty()) return;
+    if (data.size() != std::size_t(grid_.total_points))
+        fail(std::string(name) + " has " + std::to_string(data.size()) + " entries, the grid has " +
+             std::to_string(grid_.total_points) + " points");
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        // Rejects NaN and the infinity (or float overflow) that would take effect.
+        if (!(data[i] * unused_sign >= -max_abs_)) {
+            std::ostringstream m;
+            m << name << "[" << i << "] = " << data[i] << " is not usable; use "
+              << (unused_sign < 0 ? "a finite value inside obstacles (-infinity is allowed where there is none)"
+                                  : "a finite value inside targets (+infinity is allowed where there is none)");
+            fail(m.str());
+        }
+    }
+}
+
+void Validator::speed(const char* name, double value) const {
+    if (!(value >= 0) || !(value <= max_abs_))
+        fail(std::string(name) + " must be finite and not negative, got " + std::to_string(value));
+}
+
+void Validator::field(const char* name, const double* data, std::size_t size, std::size_t n) const {
+    if (size != n)
+        fail(std::string(name) + " has " + std::to_string(size) + " entries, expected " + std::to_string(n));
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(std::fabs(data[i]) <= max_abs_)) {
+            std::ostringstream m;
+            m << name << "[" << i << "] = " << data[i] << " is not finite"
+              << (std::isfinite(data[i]) ? " in single precision" : "");
+            fail(m.str());
+        }
+    }
+}
+
+double Validator::timeStep(const SolveOptions& opts, double wavespeed) const {
+    if (!(wavespeed > 0)) return opts.tMax;
+    const double dt = opts.factorCFL / wavespeed;
+    if (!(opts.tMax <= kMaxSteps * dt)) {
+        std::ostringstream m;
+        m << "tMax = " << opts.tMax << " needs more than " << kMaxSteps << " time steps of " << dt
+          << "; check the units of tMax, the speeds and the grid";
+        fail(m.str());
+    }
+    return dt;
+}
+
+} // namespace detail
+} // namespace hjb

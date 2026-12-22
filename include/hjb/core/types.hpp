@@ -39,10 +39,20 @@ enum class DissipationType {
     LocalLocal  ///< Local-Local Lax-Friedrichs (LLLF)
 };
 
-/// Boundary condition type per dimension
+/// What the solver assumes beyond the edge of the grid, per dimension.
 enum class BoundaryType {
-    Extrapolate, ///< Linear extrapolation from 2 interior points
-    Periodic     ///< Periodic wrapping
+    /// Continue the line through the two outermost points. Exact for a front
+    /// that moves straight out of the domain. Where V is positive and falls
+    /// towards the edge, the line reaches zero outside the grid, which acts
+    /// like a target there; see "Grid and boundaries" in docs/concepts.md.
+    Extrapolate,
+    /// Wrap around, for angles and other cyclic coordinates.
+    Periodic,
+    /// Like Extrapolate, but V never moves towards zero beyond the edge, so
+    /// nothing outside the grid can act as a target. Use it for reach problems
+    /// where the target or the vehicle is enclosed by obstacles. It can miss
+    /// states that are only reachable by leaving the grid.
+    ExtrapolateClamped
 };
 
 /// Floating-point precision of the GPU solve. FP32 is the real-time mode:
