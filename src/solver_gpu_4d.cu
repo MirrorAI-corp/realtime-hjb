@@ -1,280 +1,321 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Mirror AI, Corp.
 
-/// Full 4D pursuit-evasion HJBI solver with WENO5 + RK3 + LLF.
+/// 4D pursuit-evasion game on the state (x_ego, y_ego, x_obs, y_obs), in single
+/// or double precision:
+///     dV/dt = H = -v_ego |(p0, p1)| + v_obs |(p2, p3)|
 ///
-/// State: (x_ego, y_ego, x_obs, y_obs)
-/// H_std = -v_ego * ||(p0,p1)|| + v_obs * ||(p2,p3)||
+/// One kernel per Runge-Kutta stage: WENO5 stencil, Hamiltonian and stage
+/// combine in one launch, with stage 3 writing V in place. |dH/dp| is bounded by
+/// the two speeds, so the time step is computed once on the host.
 ///
-/// Templated on `Real` in {float, double}. FP32 is about 30 times faster on
-/// consumer GPUs and agrees with FP64 on the tube to within 0.1 %.
-///
-#include "hjb/options.hpp"
+/// Walls: the stencil of an axis stops at a masked state and repeats the last
+/// free value, so V has zero slope there and the agent that owns the axis gains
+/// nothing by moving into the wall. No free state ever reads a masked one.
+
+#include "hjb/solver_gpu_4d.hpp"
+#include "detail/runtime.cuh"
+#include "detail/validate.hpp"
 #include "detail/weno5.cuh"
+
 #include <cuda_runtime.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <cmath>
+
 #include <algorithm>
-#include <type_traits>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace hjb {
 namespace gpu {
 
-#define CK(call) do { \
-    cudaError_t e = (call); \
-    if (e != cudaSuccess) { \
-        fprintf(stderr, "CUDA %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); \
-        exit(1); \
-    } \
-} while(0)
+namespace {
 
-// Fused per-RK3-stage 4D PE kernel: WENO5 (direct fetch) + LLF + Hamiltonian
-// + RK stage combine + wall-mask + value clamp (+ restrict/TTR in stage 3),
-// all in-register. Replaces, PER STAGE: 4 pad kernels + 1 lf kernel + 1 CUB
-// reduction + 1 update kernel + 1 mask kernel + 1 clamp kernel (9 launches,
-// ~14 full-grid memory sweeps) with ONE launch (~3 sweeps). The CFL wavespeed
-// alpha = v_ego_max*(1/dx0+1/dx1) + v_obs*(1/dx2+1/dx3) is a constant, so dt
-// is host-computed and passed by value; no reduction, no per-step sync.
-//   STAGE 1:  out = src + dt*rhs(src)                      (src == V)
-//   STAGE 2:  out = 3/4 vold + 1/4 (src + dt*rhs(src))     (src == y1)
-//   STAGE 3:  out = 1/3 vold + 2/3 (src + dt*rhs(src))     (src == y2)
-// Stage 3 writes V in place (vold/out alias; vold is only read at the
-// thread's own cell, the stencil reads come from y2).
-template <typename T, int STAGE>
-__global__ void pe4d_stage_kernel(
-    const T* __restrict__ src, const T* vold, T* out,
-    const T* __restrict__ ego_speed,
-    const T* __restrict__ init, const T* __restrict__ mask,
-    double* ttr,
-    int N0, int N1, int N2, int N3,
-    T inv_dx0, T inv_dx1, T inv_dx2, T inv_dx3,
-    T v_ego_max, T v_obs,
-    T dt, T vclamp_lo, T vclamp_hi,
-    int restrict_update, double t_now, int np)
-{
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= np) return;
+constexpr int kBlock4D = 256;
 
-    int i3 = tid % N3; int rem = tid / N3;
-    int i2 = rem % N2; rem /= N2;
-    int i1 = rem % N1; int i0 = rem / N1;
-
-    int s2 = N3, s1 = N2 * N3, s0 = N1 * s1;
-
-    T dL0,dR0,dL1,dR1,dL2,dR2,dL3,dR3;
-    weno5_axis<T>(src, i0, N0, tid - i0 * s0, s0, kLinear, inv_dx0, dL0, dR0);
-    weno5_axis<T>(src, i1, N1, tid - i1 * s1, s1, kLinear, inv_dx1, dL1, dR1);
-    weno5_axis<T>(src, i2, N2, tid - i2 * s2, s2, kLinear, inv_dx2, dL2, dR2);
-    weno5_axis<T>(src, i3, N3, tid - i3, 1, kLinear, inv_dx3, dL3, dR3);
-
-    T dc0 = T(0.5)*(dL0+dR0), dc1 = T(0.5)*(dL1+dR1);
-    T dc2 = T(0.5)*(dL2+dR2), dc3 = T(0.5)*(dL3+dR3);
-
-    // Standard Mitchell Hamiltonian for ego(min)+obs(max):
-    //     H_std = -v_ego * ||(p0,p1)|| + v_obs * ||(p2,p3)||
-    // hj_reachability integrates BACKWARD with V_t + H_std = 0; we integrate
-    // forward with rhs = -H + diss, so kernel-H = -H_std.
-    T v_ego = ego_speed ? ego_speed[i0*N1 + i1] : v_ego_max;
-    T ego_grad = sqrt(dc0*dc0 + dc1*dc1 + T(1e-30));
-    T obs_grad = sqrt(dc2*dc2 + dc3*dc3 + T(1e-30));
-    T H_std, a0, a1, a2, a3;
-    {
-        H_std = -v_ego * ego_grad + v_obs * obs_grad;
 #ifdef HJB_PE4D_GLOBAL_LF
-        // -DHJB_PE4D_GLOBAL_LF=ON: global Lax-Friedrichs bounds.
-        a0 = v_ego; a1 = v_ego; a2 = v_obs; a3 = v_obs;
+constexpr bool kGlobalLaxFriedrichs = true;
 #else
-        a0 = v_ego * fabs(dc0) / ego_grad;
-        a1 = v_ego * fabs(dc1) / ego_grad;
-        a2 = v_obs * fabs(dc2) / obs_grad;
-        a3 = v_obs * fabs(dc3) / obs_grad;
+constexpr bool kGlobalLaxFriedrichs = false;
 #endif
-    }
-    T diss = T(0.5)*(a0*(dR0-dL0) + a1*(dR1-dL1) + a2*(dR2-dL2) + a3*(dR3-dL3));
 
-    T r = H_std + diss;   // rhs = -(-H_std) + diss
-    T center = src[tid];
+/// Constants of one solve, passed to the kernels by value.
+template <typename T>
+struct Game {
+    int N[4], stride[4], bdry[4];
+    int cells;
+    T half_inv_dx[4];
+    T v_ego, v_obs;
+    T clip_lo, clip_hi;
+    int restrict_update;
+};
 
-    T v, vo = T(0);
-    if (STAGE == 1) {
-        v = center + dt * r;
-    } else if (STAGE == 2) {
-        v = T(0.75) * vold[tid] + T(0.25) * (center + dt * r);
-    } else {
-        vo = vold[tid];
-        v = T(1.0/3.0) * vo + T(2.0/3.0) * (center + dt * r);
-    }
-    if (mask && mask[tid] > T(0.5)) v = init[tid];
-    v = fmax(vclamp_lo, fmin(vclamp_hi, v));
-    if (STAGE == 3) {
-        if (restrict_update) v = fmin(v, vo);
-        if (ttr && isinf(ttr[tid]) && v <= T(0)) {
-            ttr[tid] = (vo > T(0))
-                ? t_now + double(vo) / double(vo - v) * double(dt)
-                : t_now;
-        }
-    }
-    out[tid] = v;
+/// Bits of the per-state wall byte: kWall for a masked state, and
+/// kNearWall << d if a masked state lies within three steps along axis d.
+enum WallBits : unsigned char { kWall = 1, kNearWall = 2 };
+
+/// Index p of a periodic axis with N points; p is at most three points outside.
+__device__ __forceinline__ int wrapIndex(int p, int N) {
+    if (N < 3) return ((p % N) + N) % N;
+    return p < 0 ? p + N : (p >= N ? p - N : p);
 }
-
-
-
-
-
-
-// Device-resident-dt variants. Reads dt from device memory each step,
-// letting the CFL pipeline run end-to-end on the GPU without host syncs.
-
-
-
-
-
-// Graph-friendly variant: derives t_remaining from device-side counters and
-// updates the accumulator in place, so the kernel signature only carries
-// device pointers + per-call constants and can be captured into a graph.
-
-
-
-
-
 
 template <typename T>
-static SolveResult solve_pe4d_impl(
-    const Grid& grid, const ArrayND& initial_data,
-    const SolveOptions& opts, double v_ego_max, double v_obs,
-    const std::vector<double>& wall_mask,
-    const std::vector<double>& ego_speed_map)
-{
-    int N0=grid.N[0],N1=grid.N[1],N2=grid.N[2],N3=grid.N[3];
-    int np=grid.total_points;
-    T inv_dx[4] = {T(1.0/grid.dx[0]), T(1.0/grid.dx[1]),
-                    T(1.0/grid.dx[2]), T(1.0/grid.dx[3])};
-
-    const char* dtype = (sizeof(T) == 4) ? "fp32" : "fp64";
-    if (opts.verbose) printf("  4D WENO5+RK3+LLF (fused-stage %s): %dx%dx%dx%d = %d pts\n", dtype, N0,N1,N2,N3,np);
-
-    T *d_data,*d_y1,*d_y2;
-    CK(cudaMalloc(&d_data,np*sizeof(T)));
-    CK(cudaMalloc(&d_y1,  np*sizeof(T)));
-    CK(cudaMalloc(&d_y2,  np*sizeof(T)));
-
-    T *d_init=nullptr, *d_mask=nullptr, *d_ego_speed=nullptr;
-    bool has_mask = !wall_mask.empty() && (int)wall_mask.size()==np;
-    bool has_speed_map = !ego_speed_map.empty() && (int)ego_speed_map.size()==N0*N1;
-
-    std::vector<T> host_buf(np);
-    for (int i = 0; i < np; ++i) host_buf[i] = T(initial_data[i]);
-    CK(cudaMemcpy(d_data, host_buf.data(), np*sizeof(T), cudaMemcpyHostToDevice));
-
-    if(has_mask){
-        CK(cudaMalloc(&d_init, np*sizeof(T)));
-        CK(cudaMalloc(&d_mask, np*sizeof(T)));
-        CK(cudaMemcpy(d_init, host_buf.data(), np*sizeof(T), cudaMemcpyHostToDevice));
-        std::vector<T> mask_buf(np);
-        for (int i = 0; i < np; ++i) mask_buf[i] = T(wall_mask[i]);
-        CK(cudaMemcpy(d_mask, mask_buf.data(), np*sizeof(T), cudaMemcpyHostToDevice));
-        if (opts.verbose) printf("  Wall mask: %d states frozen\n",(int)std::count(wall_mask.begin(),wall_mask.end(),1.0));
-    }
-    if(has_speed_map){
-        CK(cudaMalloc(&d_ego_speed, N0*N1*sizeof(T)));
-        std::vector<T> sp_buf(N0*N1);
-        for (int i = 0; i < N0*N1; ++i) sp_buf[i] = T(ego_speed_map[i]);
-        CK(cudaMemcpy(d_ego_speed, sp_buf.data(), N0*N1*sizeof(T), cudaMemcpyHostToDevice));
-        double minspd=*std::min_element(ego_speed_map.begin(),ego_speed_map.end());
-        double maxspd=*std::max_element(ego_speed_map.begin(),ego_speed_map.end());
-        int nzero=0; for(auto s:ego_speed_map) if(s<0.01) nzero++;
-        if (opts.verbose) printf("  Ego speed map: [%.2f, %.2f], %d zero-speed cells\n",minspd,maxspd,nzero);
-    }
-
-    double* d_ttr = nullptr;
-    if (opts.computeTTR) {
-        CK(cudaMalloc(&d_ttr, np*sizeof(double)));
-        std::vector<double> ttr_init(np, INFINITY);
-        for (int i=0; i<np; i++) if (initial_data[i] <= 0.0) ttr_init[i] = 0.0;
-        CK(cudaMemcpy(d_ttr, ttr_init.data(), np*sizeof(double), cudaMemcpyHostToDevice));
-    }
-
-    int block=256;
-    int grid_np = (np + block - 1) / block;
-
-    // The CFL wavespeed is the constant
-    //     alpha = v_ego_max*(1/dx0 + 1/dx1) + v_obs*(1/dx2 + 1/dx3)
-    // so dt is computed once on the host and the step loop runs
-    // asynchronously.
-    T alpha_const = T(v_ego_max)*inv_dx[0] + T(v_ego_max)*inv_dx[1]
-                  + T(v_obs)*inv_dx[2]     + T(v_obs)*inv_dx[3];
-    double dt_static = (double(alpha_const) > 0.0)
-                     ? opts.factorCFL / double(alpha_const) : 1e10;
-
-    T vclamp_lo = T(opts.value_clip_lo), vclamp_hi = T(opts.value_clip_hi);
-    int restrict_flag = opts.restrictUpdate ? 1 : 0;
-
-    // One fused launch per RK3 stage (see pe4d_stage_kernel). Stage 3 writes
-    // d_data in place, so no V -> V_old memcpy is needed either.
-    auto launch_stage = [&](int stage, const T* src, const T* vold, T* out,
-                            T dt, double t_now) {
-        auto args = [&](auto stage_c) {
-            constexpr int Sc = decltype(stage_c)::value;
-            pe4d_stage_kernel<T, Sc><<<grid_np, block>>>(
-                src, vold, out, d_ego_speed, d_init, d_mask,
-                (Sc == 3 && opts.computeTTR) ? d_ttr : nullptr,
-                N0, N1, N2, N3,
-                inv_dx[0], inv_dx[1], inv_dx[2], inv_dx[3],
-                T(v_ego_max), T(v_obs),
-                dt, vclamp_lo, vclamp_hi,
-                restrict_flag, t_now, np);
-        };
-        if (stage == 1)      args(std::integral_constant<int,1>{});
-        else if (stage == 2) args(std::integral_constant<int,2>{});
-        else                 args(std::integral_constant<int,3>{});
-    };
-
-    double t = 0; int steps = 0;
-    while (t < opts.tMax - 1e-12 * opts.tMax) {
-        double dt_d = std::min(dt_static, opts.tMax - t);
-        T dt = T(dt_d);
-        launch_stage(1, d_data, d_data, d_y1, dt, t);
-        launch_stage(2, d_y1,   d_data, d_y2, dt, t);
-        launch_stage(3, d_y2,   d_data, d_data, dt, t);
-        t += dt_d; steps++;
-        if (opts.verbose && steps % 50 == 0) printf("  step %d, t=%.3f/%.3f\n", steps, t, opts.tMax);
-    }
-    CK(cudaDeviceSynchronize());
-    if (opts.verbose) printf("  Done (%s): %d steps\n", dtype, steps);
-
-    SolveResult result;
-    if (opts.computeTTR) {
-        result.ttr.resize(np);
-        CK(cudaMemcpy(result.ttr.data(), d_ttr, np*sizeof(double), cudaMemcpyDeviceToHost));
-    }
-    result.final_data.resize(np);
-    CK(cudaMemcpy(host_buf.data(), d_data, np*sizeof(T), cudaMemcpyDeviceToHost));
-    for (int i = 0; i < np; ++i) result.final_data[i] = double(host_buf[i]);
-    result.final_time = t;
-
-    cudaFree(d_data);cudaFree(d_y1);cudaFree(d_y2);
-    if(d_init)cudaFree(d_init);
-    if(d_mask)cudaFree(d_mask);
-    if(d_ego_speed)cudaFree(d_ego_speed);
-    if(d_ttr)cudaFree(d_ttr);
-    return result;
+__device__ __forceinline__ void unflatten(const Game<T>& g, int idx, int i[4]) {
+    i[0] = idx / g.stride[0]; idx -= i[0] * g.stride[0];
+    i[1] = idx / g.stride[1]; idx -= i[1] * g.stride[1];
+    i[2] = idx / g.stride[2];
+    i[3] = idx - i[2] * g.stride[2];
 }
 
-SolveResult solveGPU_PursuitEvasion4D(
-    const Grid& grid, const ArrayND& initial_data,
-    const SolveOptions& opts, double v_ego_max, double v_obs,
-    const std::vector<double>& wall_mask,
-    const std::vector<double>& ego_speed_map)
-{
-    if (opts.precision == Precision::FP32) {
-        return solve_pe4d_impl<float>(grid, initial_data, opts, v_ego_max, v_obs,
-                                       wall_mask, ego_speed_map);
+/// Sets the kNearWall bits. Works in place: other threads read only the kWall
+/// bit of this byte, which does not change.
+template <typename T>
+__global__ void mark_near_walls_kernel(Game<T> g, unsigned char* wall) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= g.cells) return;
+    int i[4];
+    unflatten(g, idx, i);
+    int bits = wall[idx] & kWall;
+    for (int d = 0; d < 4; ++d) {
+        for (int k = -3; k <= 3; ++k) {
+            int p = i[d] + k;
+            if (g.bdry[d] == kPeriodic) p = wrapIndex(p, g.N[d]);
+            if (k == 0 || p < 0 || p >= g.N[d]) continue;
+            if (wall[idx + (p - i[d]) * g.stride[d]] & kWall) bits |= kNearWall << d;
+        }
     }
-    return solve_pe4d_impl<double>(grid, initial_data, opts, v_ego_max, v_obs,
-                                    wall_mask, ego_speed_map);
+    wall[idx] = (unsigned char)bits;
+}
+
+/// fetch7 for an axis with walls. On each side the stencil runs until it meets a
+/// masked state, beyond which it repeats the last free value, or the edge of the
+/// grid, beyond which it follows the boundary rule of the axis.
+template <typename T>
+__device__ __forceinline__ void fetch7_walled(const T* __restrict__ V, const unsigned char* __restrict__ wall,
+                                              int idxc, int N, int base, int stride, int bdry, T f[7]) {
+    f[3] = V[base + idxc * stride];
+    for (int side = -1; side <= 1; side += 2) {
+        T last = f[3], slope = T(0);
+        int beyond = 0;   // steps past the last value read, once the stencil has stopped
+        for (int k = 1; k <= 3; ++k) {
+            if (beyond == 0) {
+                int p = idxc + side * k;
+                if (bdry == kPeriodic) p = wrapIndex(p, N);
+                const int at = base + p * stride;
+                if (p < 0 || p >= N) {
+                    // `last` is the outermost value. The slope towards it comes
+                    // from the point before, unless that is inside a wall.
+                    const int inner = at - 2 * side * stride;
+                    if (!(wall[inner] & kWall)) slope = ghost_slope(last, V[inner], bdry);
+                    beyond = 1;
+                } else if (wall[at] & kWall) {
+                    beyond = 1;
+                } else {
+                    last = V[at];
+                }
+            } else {
+                ++beyond;
+            }
+            f[3 + side * k] = last + T(beyond) * slope;
+        }
+    }
+}
+
+template <typename T, int STAGE, bool WALLS>
+__global__ void pursuit_evasion_stage_kernel(
+    Game<T> g, const T* __restrict__ src, const T* vold, T* out,
+    const unsigned char* __restrict__ wall, const T* __restrict__ ego_speed,
+    double* ttr, T dt, double t_now)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= g.cells) return;
+    // Masked states keep V0. The buffers of stages 1 and 2 stay unset there,
+    // which is safe because nothing reads them.
+    const int bits = WALLS ? wall[idx] : 0;
+    if (bits & kWall) return;
+
+    int i[4];
+    unflatten(g, idx, i);
+    T dc[4], hj[4];   // central average and half jump of the one-sided derivatives
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        const int base = idx - i[d] * g.stride[d];
+        T f[7];
+        if (WALLS && (bits & (kNearWall << d)))
+            fetch7_walled<T>(src, wall, i[d], g.N[d], base, g.stride[d], g.bdry[d], f);
+        else
+            fetch7<T>(src, i[d], g.N[d], base, g.stride[d], g.bdry[d], f);
+        weno5_pair<T>(f, g.half_inv_dx[d], dc[d], hj[d]);
+    }
+
+    const T v_ego = ego_speed ? ego_speed[i[0] * g.N[1] + i[1]] : g.v_ego;
+    T rhs;
+    if (kGlobalLaxFriedrichs) {
+        rhs = -v_ego * sqrt(dc[0] * dc[0] + dc[1] * dc[1]) + g.v_obs * sqrt(dc[2] * dc[2] + dc[3] * dc[3])
+            + v_ego * (hj[0] + hj[1]) + g.v_obs * (hj[2] + hj[3]);
+    } else {
+        // Godunov flux: the exact Riemann solution for this Hamiltonian, so it
+        // needs no dissipation coefficient. The pursuer uses only slopes that
+        // lead down from this state and the evader only those that lead up:
+        //     p_ego = max(dL, -dR, 0) = max(|dc| - hj, 0)
+        //     p_obs = max(-dL, dR, 0) = max(|dc| + hj, 0)
+        // Written with comparisons because fmax(NaN, 0) is 0, which would hide
+        // an overflow in the stencil.
+        T p[4];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            p[d] = d < 2 ? fabs(dc[d]) - hj[d] : fabs(dc[d]) + hj[d];
+            if (p[d] < T(0)) p[d] = T(0);
+        }
+        rhs = -v_ego * sqrt(p[0] * p[0] + p[1] * p[1]) + g.v_obs * sqrt(p[2] * p[2] + p[3] * p[3]);
+    }
+
+    T v = src[idx] + dt * rhs;
+    if (STAGE == 2) v = T(0.75) * vold[idx] + T(0.25) * v;
+    if (STAGE == 3) v = T(1.0 / 3.0) * vold[idx] + T(2.0 / 3.0) * v;
+    if (isfinite(v)) {   // NaN and infinity stay visible in the result
+        if (v < g.clip_lo) v = g.clip_lo;
+        if (v > g.clip_hi) v = g.clip_hi;
+    }
+    if (STAGE == 3)
+        v = finish_step<T>(idx, v, vold[idx], double(dt), nullptr, nullptr, ttr, g.restrict_update, t_now);
+    out[idx] = v;
+}
+
+/// wall_mask as bytes, 1 for a wall. Empty if there is no mask.
+std::vector<unsigned char> wallBytes(const detail::Validator& check, const std::vector<double>& mask, int cells) {
+    std::vector<unsigned char> bytes(mask.size());
+    if (mask.empty()) return bytes;
+    if (mask.size() != std::size_t(cells))
+        check.fail("wall_mask has " + std::to_string(mask.size()) + " entries, expected one per grid point (" +
+                   std::to_string(cells) + ") or none");
+    for (std::size_t i = 0; i < mask.size(); ++i) {
+        if (mask[i] != 0.0 && mask[i] != 1.0) {
+            std::ostringstream m;
+            m << "wall_mask[" << i << "] = " << mask[i] << "; use 1 for walls and 0 elsewhere";
+            check.fail(m.str());
+        }
+        bytes[i] = mask[i] != 0.0 ? kWall : 0;
+    }
+    return bytes;
+}
+
+/// Checks ego_speed_map and limits it to v_ego. Values up to 1e-6 (relative)
+/// above v_ego are taken for v_ego rounded to single precision.
+std::vector<double> speedMap(const detail::Validator& check, std::vector<double> map, int N0, int N1, double v_ego) {
+    if (map.empty()) return map;
+    if (map.size() != std::size_t(N0) * std::size_t(N1))
+        check.fail("ego_speed_map has " + std::to_string(map.size()) + " entries, expected N0 * N1 = " +
+                   std::to_string((long long)N0 * N1) + " or none");
+    for (std::size_t i = 0; i < map.size(); ++i) {
+        if (!(map[i] >= 0.0) || !(map[i] <= v_ego * (1.0 + 1e-6))) {
+            std::ostringstream m;
+            m << "ego_speed_map[" << i << "] = " << map[i] << " is outside [0, v_ego = " << v_ego << "]";
+            check.fail(m.str());
+        }
+        map[i] = std::min(map[i], v_ego);
+    }
+    return map;
+}
+
+template <typename T>
+SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOptions& opts, double v_ego, double v_obs,
+                  const std::vector<double>& wall_mask, const std::vector<double>& ego_speed_map) {
+    const detail::Validator check("solveGPU_PursuitEvasion4D", grid, sizeof(T) == sizeof(float));
+    check.problem(4, initial_data, opts, /*constraints_supported=*/false);
+    check.speed("v_ego", v_ego);
+    check.speed("v_obs", v_obs);
+    if (!(opts.value_clip_lo < opts.value_clip_hi))
+        check.fail("value_clip_lo must be less than value_clip_hi, got " + std::to_string(opts.value_clip_lo) +
+                   " and " + std::to_string(opts.value_clip_hi));
+    const int cells = grid.total_points;
+    const std::vector<unsigned char> walls = wallBytes(check, wall_mask, cells);
+    const std::vector<double> speeds = speedMap(check, ego_speed_map, grid.N[0], grid.N[1], v_ego);
+
+    // The clip is a guard against runaway values only and must not decide what
+    // counts as captured. One that cuts into the range of V0 would flatten V next
+    // to the front, or, if it does not span 0, reclassify whole regions. So it is
+    // widened to the range of V0, with the length of that range as a margin on
+    // both sides because extrapolation at the grid edge moves V slightly beyond.
+    double v0_min = initial_data[0], v0_max = initial_data[0];
+    for (const double v : initial_data.hostVec()) {
+        if (v < v0_min) v0_min = v;
+        if (v > v0_max) v0_max = v;
+    }
+    const double margin = v0_max - v0_min;
+
+    Game<T> g;
+    g.cells = cells;
+    double wavespeed = 0.0;
+    for (int d = 3; d >= 0; --d) {
+        g.N[d] = grid.N[d];
+        g.stride[d] = d == 3 ? 1 : g.stride[d + 1] * g.N[d + 1];
+        g.bdry[d] = boundaryCode(grid.bdry[d]);
+        g.half_inv_dx[d] = T(0.5 / grid.dx[d]);
+        wavespeed += (d < 2 ? v_ego : v_obs) / grid.dx[d];
+    }
+    g.v_ego = T(v_ego);
+    g.v_obs = T(v_obs);
+    g.clip_lo = T(std::min(opts.value_clip_lo, v0_min - margin));
+    g.clip_hi = T(std::max(opts.value_clip_hi, v0_max + margin));
+    g.restrict_update = opts.restrictUpdate ? 1 : 0;
+    const double dt_max = check.timeStep(opts, wavespeed);
+
+    Session s;
+    T* v  = s.upload<T>(initial_data.data(), cells);
+    T* y1 = s.alloc<T>(cells);
+    T* y2 = s.alloc<T>(cells);
+    const T* ego_speed = s.uploadOptional<T>(speeds);
+    double* ttr = opts.computeTTR ? s.alloc<double>(cells) : nullptr;
+    s.initState<T>(v, ttr, nullptr, nullptr, cells);
+    const int blocks = blocksFor(cells, kBlock4D);
+    unsigned char* wall = nullptr;
+    if (!walls.empty()) {
+        wall = s.uploadRaw(walls.data(), walls.size());
+        mark_near_walls_kernel<T><<<blocks, kBlock4D, 0, s.stream()>>>(g, wall);
+        s.launched("mark_near_walls_kernel");
+    }
+
+    if (opts.verbose) {
+        std::printf("  4D pursuit-evasion (%s): %d x %d x %d x %d = %d states, dt = %.3g\n",
+                    sizeof(T) == sizeof(float) ? "FP32" : "FP64", g.N[0], g.N[1], g.N[2], g.N[3], cells, dt_max);
+        if (wall) std::printf("  walls: %lld states\n", (long long)std::count(walls.begin(), walls.end(), kWall));
+    }
+
+    auto launch = [&](auto kernel, const T* src, T* out, double t, double dt) {
+        kernel<<<blocks, kBlock4D, 0, s.stream()>>>(g, src, v, out, wall, ego_speed, ttr, T(dt), t);
+    };
+    int steps = 0;
+    SolveResult r;
+    r.final_time = integrate(s, opts.tMax, dt_max, "pursuit_evasion_stage_kernel", [&](double t, double dt) {
+        if (wall) {
+            launch(pursuit_evasion_stage_kernel<T, 1, true>, v, y1, t, dt);
+            launch(pursuit_evasion_stage_kernel<T, 2, true>, y1, y2, t, dt);
+            launch(pursuit_evasion_stage_kernel<T, 3, true>, y2, v, t, dt);
+        } else {
+            launch(pursuit_evasion_stage_kernel<T, 1, false>, v, y1, t, dt);
+            launch(pursuit_evasion_stage_kernel<T, 2, false>, y1, y2, t, dt);
+            launch(pursuit_evasion_stage_kernel<T, 3, false>, y2, v, t, dt);
+        }
+        if (++steps % 50 == 0 && opts.verbose) std::printf("  step %d, t = %.3f of %.3f\n", steps, t + dt, opts.tMax);
+    });
+    s.downloadValue<T>(r.final_data.hostVec(), v, cells);
+    if (ttr) s.download<double>(r.ttr.hostVec(), ttr, cells);
+    if (opts.verbose) std::printf("  done: %d steps\n", steps);
+    return r;
+}
+
+} // namespace
+
+SolveResult solveGPU_PursuitEvasion4D(const Grid& grid, const ArrayND& initial_data, const SolveOptions& opts,
+                                      double v_ego, double v_obs,
+                                      const std::vector<double>& wall_mask,
+                                      const std::vector<double>& ego_speed_map) {
+    return opts.precision == Precision::FP32
+        ? solve<float>(grid, initial_data, opts, v_ego, v_obs, wall_mask, ego_speed_map)
+        : solve<double>(grid, initial_data, opts, v_ego, v_obs, wall_mask, ego_speed_map);
 }
 
 } // namespace gpu
