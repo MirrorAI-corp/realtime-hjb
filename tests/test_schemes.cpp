@@ -119,6 +119,38 @@ HJB_TEST(schemes_at_large_gradients) {
     }
 }
 
+// Only the sign of obstacle_sdf decides what is reached, so a mask gives the same
+// result at any height from the largest |V0| outside the obstacle upwards. Inside
+// the obstacle V is the height itself.
+HJB_TEST(schemes_ignore_the_height_of_obstacles) {
+    for (const Problem& p : problems()) {
+        if (p.options.obstacle_sdf.empty()) continue;   // not supported
+        const std::vector<double>& sdf = p.options.obstacle_sdf;
+        double largest = 0.0;
+        for (std::size_t i = 0; i < sdf.size(); ++i)
+            if (sdf[i] <= 0) largest = std::max(largest, std::fabs(p.v0[int(i)]));
+        const auto solve = [&](double height) {
+            Problem q = p;
+            for (double& x : q.options.obstacle_sdf) x = x > 0 ? height : -height;
+            return q.solve();
+        };
+        const SolveResult low = solve(largest);
+        for (double height : {1e3 * largest, 1e9 * largest}) {
+            const SolveResult high = solve(height);
+            int different = 0, inside = 0, wrong_inside = 0;
+            for (std::size_t i = 0; i < sdf.size(); ++i) {
+                const int k = int(i);
+                different += high.ttr[k] != low.ttr[k] || (!low.labels.empty() && high.labels[i] != low.labels[i]) ||
+                             (sdf[i] <= 0 && high.final_data[k] != low.final_data[k]);
+                inside += sdf[i] > 0;
+                wrong_inside += sdf[i] > 0 && !near(high.final_data[k], height, 1e-6);
+            }
+            CHECK(different == 0 && wrong_inside == 0 && inside > 0, "%s, height %.3g: %d cells differ from height %.3g, "
+                  "%d of %d obstacle cells have another V", p.name.c_str(), height, different, largest, wrong_inside, inside);
+        }
+    }
+}
+
 // A front that lands on a grid point exactly at the end of a step reaches it.
 // All numbers are binary fractions: V = x - t without round-off, and the front
 // passes one grid point every second step.

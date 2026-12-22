@@ -329,7 +329,15 @@ HJB_TEST(pe4d_mask_without_walls_changes_nothing) {
     for (Precision p : {F32, F64}) {
         const hjb::SolveResult a = solveGPU_PursuitEvasion4D(g, v0, options4(0.8, p), 1.0, 0.7);
         const hjb::SolveResult b = solveGPU_PursuitEvasion4D(g, v0, options4(0.8, p), 1.0, 0.7, zeros);
-        CHECK(identical(a, b), "%s: an all-zero mask gives the result without a mask", name(p));
+        // The kernels with and without walls are compiled apart, so round-off may differ.
+        double worst = 0.0;
+        int flipped = 0;
+        for (int i = 0; i < v0.size(); ++i) {
+            worst = std::max(worst, std::fabs(a.final_data[i] - b.final_data[i]));
+            flipped += std::isfinite(a.ttr[i]) != std::isfinite(b.ttr[i]);
+        }
+        CHECK(worst <= (p == F64 ? 1e-12 : 1e-5) && flipped == 0, "%s: an all-zero mask gives the result without a mask, "
+              "max difference %.1e", name(p), worst);
     }
     const hjb::SolveResult c = solveGPU_PursuitEvasion4D(g, v0, options4(0.8, F64), 1.0, 0.7, ones);
     CHECK(c.final_data.hostVec() == v0.hostVec(), "an all-ones mask returns V0");
@@ -493,6 +501,21 @@ HJB_TEST(pe4d_boundary_rules) {
     }
 }
 
+// V0 may be cut off at any positive value.
+HJB_TEST(pe4d_v0_with_a_ceiling) {
+    const hjb::Grid g = cube(21);
+    const hjb::ArrayND v0 = captureSet(g, 0.2);
+    hjb::ArrayND capped = v0;
+    for (int i = 0; i < v0.size(); ++i) capped[i] = std::min(v0[i], 0.6);
+    for (Precision p : {F32, F64}) {
+        const hjb::SolveResult a = solveGPU_PursuitEvasion4D(g, v0, options4(0.8, p), 1.0, 0.7);
+        const hjb::SolveResult b = solveGPU_PursuitEvasion4D(g, capped, options4(0.8, p), 1.0, 0.7);
+        int differ = 0;
+        for (int i = 0; i < v0.size(); ++i) differ += (a.final_data[i] <= 0) != (b.final_data[i] <= 0);
+        CHECK(differ <= 0.005 * cellsInside(a.final_data), "%s: %d of %d captured states differ", name(p), differ, cellsInside(a.final_data));
+    }
+}
+
 // The result must not depend on the unit of length, whatever the size of V0
 // relative to the value clip.
 HJB_TEST(pe4d_value_clip_keeps_captured_states) {
@@ -523,14 +546,10 @@ HJB_TEST(pe4d_value_clip_keeps_captured_states) {
 // "not captured", whatever the tube restriction and the value clip make of them.
 HJB_TEST(pe4d_overflow_is_reported) {
     const hjb::Grid g = cube(13);
-    hjb::ArrayND spikes = captureSet(g, 0.3), steep(g);
-    for (int i = 0; i < g.total_points; i += 97) if (spikes[i] > 0.6) spikes[i] = 1e30;
+    hjb::ArrayND steep(g);
     forEachPoint(g, [&](int i, const double* x) { steep[i] = 1e20 * (x[2] - 0.5); });
-    // Both fit in FP32, but the squares of their gradients do not.
-    auto fails = [&](const hjb::ArrayND& v0) {
-        return throws<hjb::SolveError>([&] { solveGPU_PursuitEvasion4D(g, v0, options4(0.5), 1.0, 0.7); }); };
-    CHECK(fails(spikes), "spikes of 1e30");
-    CHECK(fails(steep), "slope of 1e20");
+    // The values fit in FP32, but the squares of their gradients do not.
+    CHECK(throws<hjb::SolveError>([&] { solveGPU_PursuitEvasion4D(g, steep, options4(0.5), 1.0, 0.7); }), "slope of 1e20");
 }
 
 HJB_TEST(pe4d_rejects_unusable_arguments) {

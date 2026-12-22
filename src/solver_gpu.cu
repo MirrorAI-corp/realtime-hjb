@@ -11,6 +11,7 @@
 #include "hjb/solver_gpu.hpp"
 #include "detail/runtime.cuh"
 #include "detail/validate.hpp"
+#include "detail/obstacle_height.hpp"
 #include "detail/weno5.cuh"
 
 #include <cuda_runtime.h>
@@ -119,21 +120,23 @@ __global__ void double_integrator_stage_kernel(
 /// Inputs and buffers both solvers share.
 struct Problem2D {
     Session s;
+    const detail::ObstacleHeight height;
     int np, blocks, restrict_update;
     double *v, *ttr, *obstacle, *target;
 
     Problem2D(const Grid& grid, const ArrayND& initial_data, const SolveOptions& opts)
-        : np(grid.total_points), blocks(blocksFor(np, kBlock2D)), restrict_update(opts.restrictUpdate ? 1 : 0),
+        : height(initial_data.hostVec(), opts), np(grid.total_points), blocks(blocksFor(np, kBlock2D)), restrict_update(opts.restrictUpdate ? 1 : 0),
           v(s.upload<double>(initial_data.data(), np)),
           ttr(opts.computeTTR ? s.alloc<double>(np) : nullptr),
           obstacle(s.uploadOptional<double>(opts.obstacle_sdf)),
           target(s.uploadOptional<double>(opts.target_sdf)) {
-        s.initState<double>(v, ttr, obstacle, target, np);
+        s.initState<double>(v, ttr, obstacle, target, np, height.value());
     }
 
     SolveResult result(const double* v_final, double t) {
         SolveResult r;
         s.downloadValue<double>(r.final_data.hostVec(), v_final, np);
+        height.restore<double>(r.final_data.hostVec());
         if (ttr) s.download<double>(r.ttr.hostVec(), ttr, np);
         r.final_time = t;
         return r;

@@ -269,6 +269,26 @@ HJB_TEST(runtime_overflow_during_the_solve_throws) {
     }
 }
 
+// The same with V0 > 0 everywhere. No cell is near a target, and the bound that
+// keeps a positive V above its neighbours must not hide the infinity.
+HJB_TEST(runtime_overflow_without_a_target_throws) {
+    for (const Problem& p : problems()) {
+        Problem huge = p;
+        huge.options.obstacle_sdf.clear();
+        huge.options.target_sdf.clear();
+        huge.options.initial_labels.clear();
+        const double scale = p.singlePrecision() ? 1e30 : 1e200;
+        for (double& v : huge.v0.hostVec()) v = scale * (10 + v);
+        bool threw = false;
+        for (double tMax : {1e-3 * p.options.tMax, p.options.tMax}) {
+            huge.options.tMax = tMax;
+            threw = throws<SolveError>([&] { huge.solve(); });
+            if (!threw) break;
+        }
+        CHECK(threw, "%s: V0 of about %g throws SolveError", p.name.c_str(), 10 * scale);
+    }
+}
+
 // ---- arguments ------------------------------------------------------------------
 
 // Every array of the wrong length and every number that is not one must be

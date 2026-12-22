@@ -261,6 +261,41 @@ HJB_TEST(air3d_steep_initial_data_in_fp32) {
     }
 }
 
+// Walls five cells thick with doorways two cells wide, as signed distances. In
+// relative coordinates and without turning, positions change at up to v_a + v_b = 10.
+HJB_TEST(air3d_narrow_doorways_are_no_targets) {
+    const Grid g = Grid::create(3, {-12, -12, 0}, {12, 12, 2 * M_PI}, {121, 121, 8}, {C, C, P});
+    const double h = g.dx[0], w = 2.5 * h, all = hjb::kInfinity;
+    const ArrayND v0 = disc(g, -7, -7, 1.2);
+    std::vector<double> wall(g.total_points, -hjb::kInfinity);
+    const double ends[] = {-20, -6 - h / 2, -6 + 1.5 * h, 6 - h / 2, 6 + 1.5 * h, 20};
+    for (int k = 0; k < 6; k += 2) {
+        const ArrayND upright = hjb::shapeRectangle(g, {-w, ends[k], -all}, {w, ends[k + 1], all});
+        const ArrayND level = hjb::shapeRectangle(g, {ends[k], -w, -all}, {ends[k + 1], w, all});
+        for (int i = 0; i < g.total_points; ++i) wall[i] = std::max({wall[i], -upright[i], -level[i]});
+    }
+    for (Precision p : kBoth) {
+        SolveOptions o = air3dOptions(0.3, p);
+        o.obstacle_sdf = wall;
+        const SolveResult r = solveGPU_Air3D(g, v0, o, 5.0, 5.0, 0.0);
+        int wrong = 0;
+        for (int i = 0; i < g.total_points; ++i) wrong += r.final_data[i] <= 0 && v0[i] > 10 * 0.3 + 2 * h;
+        CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s: %d cells reached, %d of them out of reach",
+              name(p), cellsInside(r.final_data), wrong);
+    }
+}
+
+// V0 may be cut off at any positive value.
+HJB_TEST(air3d_v0_with_a_ceiling) {
+    const Grid g = benchmarkGrid(51);
+    ArrayND v0 = disc(g, 0, 0, 5.0);
+    for (int i = 0; i < v0.size(); ++i) v0[i] = std::min(v0[i], 5.0);
+    for (Precision p : kBoth) {
+        const int n = cellsInside(solveGPU_Air3D(g, v0, air3dOptions(2.0, p), 5.0, 5.0, 1.0).final_data);
+        CHECK(std::abs(n - 11197) <= 4, "%s: %d cells (11197 without the ceiling)", name(p), n);
+    }
+}
+
 HJB_TEST(air3d_final_time_is_the_horizon) {
     Grid g = benchmarkGrid(11);
     ArrayND v0 = disc(g, 0, 0, 5.0);

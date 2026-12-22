@@ -232,6 +232,69 @@ HJB_TEST(holonomic_on_narrow_grids) {
     }
 }
 
+// Walls five cells thick with doorways two and three cells wide, as signed
+// distances. Within T nothing beyond r + T can be reached. (Given as masks, the
+// same walls make WENO5 undershoot in the gaps and create false targets.)
+HJB_TEST(narrow_doorways_are_no_targets) {
+    const Grid g = square(201, 1.0, C);
+    const ArrayND v0 = hjb::shapeSphere(g, {-0.6, -0.6}, 0.1);
+    const double T = 0.3, h = g.dx[0];
+    for (int width : {2, 3}) {
+        SolveOptions o = options(T);
+        o.obstacle_sdf.assign(g.total_points, -kInf);
+        // Doors at the cells 50, 51 (, 52) and 150, 151 (, 152) of each wall.
+        const double ends[] = {-2, -0.5 - h / 2, -0.5 + (width - 0.5) * h, 0.5 - h / 2, 0.5 + (width - 0.5) * h, 2};
+        for (int k = 0; k < 6; k += 2) {
+            for (bool upright : {true, false}) {
+                const double w = 2.5 * h, lo = ends[k], hi = ends[k + 1];
+                const ArrayND piece = upright ? hjb::shapeRectangle(g, {-w, lo}, {w, hi}) : hjb::shapeRectangle(g, {lo, -w}, {hi, w});
+                for (int i = 0; i < piece.size(); ++i) o.obstacle_sdf[i] = std::max(o.obstacle_sdf[i], -piece[i]);
+            }
+        }
+        for (int solver = 0; solver < 4; ++solver) {
+            o.accuracy = solver < 3 ? kLevels[solver].a : AccuracyLevel::VeryHigh;
+            const SolveResult r = solver < 3 ? solveGPU_HolonomicL2(g, v0, o, 1.0) : solveGPU_DoubleIntegrator2D(g, v0, o, 1.0);
+            // The double integrator moves at up to |(x2, u)| <= sqrt(2) here.
+            const double reach = solver < 3 ? T : std::sqrt(2.0) * T;
+            int wrong = 0;
+            for (int i = 0; i < v0.size(); ++i) wrong += r.final_data[i] <= 0 && v0[i] > reach + 2 * h;
+            CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s, doors of %d cells: %d cells reached, %d out of reach",
+                  solver < 3 ? kLevels[solver].name : "double integrator", width, cellsInside(r.final_data), wrong);
+        }
+    }
+}
+
+// A dip in V that stays above zero keeps its depth: V(x, t) is the smallest V0
+// within t of x. Without restrictUpdate the dissipation lifts its tip, by less
+// than half a cell with WENO5, and nothing may lift it further.
+HJB_TEST(positive_minimum_is_not_lifted) {
+    const Grid g = square(81);
+    const ArrayND v0 = sample(g, [](const double* x) { return 0.3 + std::hypot(x[0], x[1]); });
+    const double lift[] = {0.0251, 0.0155, 0.0095};
+    for (int k = 0; k < 3; ++k) {
+        SolveOptions o = options(0.4, kLevels[k].a);
+        o.restrictUpdate = false;
+        const SolveResult r = solveGPU_HolonomicL2(g, v0, o, 1.0);
+        const double lowest = *std::min_element(r.final_data.hostVec().begin(), r.final_data.hostVec().end());
+        CHECK(lowest >= 0.3 && lowest < 0.3 + lift[k], "%s: lowest V %.6f (exact 0.3)", kLevels[k].name, lowest);
+    }
+}
+
+// V0 far from the target is not touched: here it grows with the square of the
+// distance, to more than a thousand times its change across the front.
+HJB_TEST(holonomic_quadratic_v0) {
+    const Grid g = square(201);
+    const double r2 = 9 * g.dx[0] * g.dx[0], T = 0.2;
+    const ArrayND v0 = sample(g, [&](const double* x) { return x[0] * x[0] + x[1] * x[1] - r2; });
+    const SolveResult r = solveGPU_HolonomicL2(g, v0, options(T), 1.0);
+    double worst = 0;
+    forEachPoint(g, [&](int i, const double* x) {
+        const double d = std::hypot(x[0], x[1]), exact = d > T ? (d - T) * (d - T) - r2 : -r2;
+        if (std::fabs(d - T) > 5 * g.dx[0]) keepLargest(worst, std::fabs(r.final_data[i] - exact));
+    });
+    CHECK(worst < 1e-3, "max error in V %.1e", worst);
+}
+
 // V0 is positive everywhere and falls towards one of the four edges. Extrapolate
 // continues the slope beyond the edge, so V = V0 - 0.5 u s reaches zero although
 // the grid holds no target. ExtrapolateClamped keeps min V0 = 0.2.
@@ -256,6 +319,17 @@ HJB_TEST(holonomic_boundary_rules) {
                 }
             }
         }
+        // A negative V that falls outwards goes on falling under both rules.
+        double negative = 0;
+        for (hjb::BoundaryType b : {E, C}) {
+            const Grid g = Grid::create(2, {-1, -1}, {1, 1}, {41, 31}, {b, b});
+            const ArrayND v0 = sample(g, [](const double* x) { return 0.2 - 0.5 * (1 + x[0]); });
+            const SolveResult r = solveGPU_HolonomicL2(g, v0, options(0.8, l.a), 1.0);
+            forEachPoint(g, [&](int i, const double* x) {
+                if (x[0] > -0.1) keepLargest(negative, std::fabs(r.final_data[i] - (v0[i] - 0.4)));
+            });
+        }
+        CHECK(negative < 1e-12, "%s, V < 0 at the edge: max error %.2g against V0 - 0.4", l.name, negative);
         // WENO5 undershoots a little at the kink that clamping makes at the edge.
         const double tol = l.a == AccuracyLevel::VeryHigh ? 1e-4 : 1e-12;
         CHECK(error < 1e-12, "%s, Extrapolate: max error %.2g against V0 - 0.4", l.name, error);

@@ -45,14 +45,19 @@ inline void checkCuda(cudaError_t err, const char* what) {
 inline int blocksFor(int n, int block) { return n / block + (n % block != 0); }
 
 /// Applies the value constraints to V0 and initialises the time-to-reach from
-/// the result, so that V, TTR and labels agree from the first step on.
+/// the result, so that V, TTR and labels agree from the first step on. V0 and the
+/// obstacle are cut at `height`, see detail::ObstacleHeight.
 template <typename T>
-__global__ void init_state_kernel(T* v, double* ttr, const T* obstacle, const T* target, int n) {
+__global__ void init_state_kernel(T* v, double* ttr, T* obstacle, const T* target, T height, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     T x = v[i];
     if (target && target[i] < x) x = target[i];
-    if (obstacle && x < obstacle[i]) x = obstacle[i];
+    if (x > height) x = height;
+    if (obstacle) {
+        if (obstacle[i] > height) obstacle[i] = height;
+        if (x < obstacle[i]) x = obstacle[i];
+    }
     v[i] = x;
     if (ttr) ttr[i] = (x <= T(0)) ? 0.0 : double(INFINITY);
 }
@@ -161,9 +166,10 @@ public:
 
     /// V0 constraints and TTR start values, see init_state_kernel.
     template <typename T>
-    void initState(T* v, double* ttr, const T* obstacle, const T* target, int n) {
+    void initState(T* v, double* ttr, T* obstacle, const T* target, int n,
+                   double height = double(INFINITY)) {
         if (!ttr && !obstacle && !target) return;
-        init_state_kernel<T><<<blocksFor(n, 256), 256, 0, stream_>>>(v, ttr, obstacle, target, n);
+        init_state_kernel<T><<<blocksFor(n, 256), 256, 0, stream_>>>(v, ttr, obstacle, target, T(height), n);
         launched("init_state_kernel");
     }
 

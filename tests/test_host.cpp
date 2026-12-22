@@ -6,8 +6,10 @@
 
 #include "harness.hpp"
 
+#include "../src/detail/obstacle_height.hpp"
 #include "../src/detail/validate.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cfloat>
 #include <climits>
@@ -532,4 +534,45 @@ HJB_TEST(validator_time_step) {
     CHECK(check.timeStep(o, 2.49e7) > 0, "just under 1e8 steps");
     CHECK(rejects([&] { check.timeStep(o, 2.51e7); }, "time steps"), "just over 1e8 steps");
     CHECK(rejects([&] { check.timeStep(o, kInf); }, "time steps"), "infinite wave speed");
+}
+
+// ---- height of obstacles --------------------------------------------------------
+
+// Obstacles count as no higher than the largest |V0| outside them.
+HJB_TEST(obstacle_height_is_the_largest_value_outside) {
+    using hjb::detail::ObstacleHeight;
+    const hjb::Grid g = square(41);
+    const hjb::ArrayND distance = hjb::shapeSphere(g, {0, 0}, 0.2);
+    hjb::SolveOptions o;
+    CHECK(ObstacleHeight(distance.hostVec(), o).value() == kInf, "no obstacle");
+
+    o.obstacle_sdf.assign(g.total_points, -1e6);
+    double largest = 0.0;
+    hjb::ArrayND v0 = distance;
+    forEachPoint(g, [&](int i, const double* x) {
+        if (x[0] > 0.5) { o.obstacle_sdf[i] = 1e6; v0[i] = 1e9; }   // V0 is higher still
+        else largest = std::max(largest, distance[i]);
+    });
+    const ObstacleHeight height(v0.hostVec(), o);
+    CHECK(height.value() == largest, "%.4f, the largest V0 outside is %.4f", height.value(), largest);
+
+    // Only obstacle cells at the limit get their start value back.
+    std::vector<double> v = distance.hostVec();
+    const int inside = g.flatIndex2D(40, 20), low = g.flatIndex2D(40, 0), corner = g.flatIndex2D(0, 0);
+    v[inside] = largest * (1 - 1e-9);
+    v[low] = 0.5 * largest;
+    v[corner] = 2 * largest;
+    height.restore<double>(v);
+    CHECK(v[inside] == 1e9 && v[low] == 0.5 * largest && v[corner] == 2 * largest, "restored to %g; %g and %g stay",
+          v[inside], v[low], v[corner]);
+    v[inside] = 2e9;
+    height.restore<double>(v);
+    CHECK(v[inside] == 2e9, "a value above its start stays");
+
+    // target_sdf takes part in V at time 0, and values below zero count too.
+    o.target_sdf.assign(g.total_points, -7.0);
+    CHECK(ObstacleHeight(v0.hostVec(), o).value() == 7.0, "V = -7 outside the obstacle");
+    o.target_sdf.clear();
+    o.obstacle_sdf.assign(g.total_points, 1.0);
+    CHECK(ObstacleHeight(v0.hostVec(), o).value() == kInf, "obstacle everywhere");
 }

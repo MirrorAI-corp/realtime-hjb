@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <random>
 
 using namespace test;
 using hjb::AccuracyLevel;
@@ -273,6 +274,148 @@ HJB_TEST(drifter_clamped_edge_in_outward_wind) {
         });
         CHECK(due > 7000 && missed <= 10 && wrong <= 50, "%s: %d cells reached that are out of reach, %d of %d missed",
               l.name, wrong, missed, due);
+    }
+}
+
+// A closed round wall, three cells thick, given as a mask of height +-H. The
+// undershoot beside a wall grows with its height, about 2e-5 H here, so without a
+// limit on H the values outside drop below zero at 1e4. Limited, a tall mask is as
+// good as a low one, and no better: signed distances are the safe choice.
+HJB_TEST(drifter_tall_walls_do_not_leak) {
+    const Grid g = square(121, 1.0, C);
+    const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.1);
+    Flow flow(g, {0, 0});
+    std::vector<char> wall(g.total_points), outside(g.total_points);
+    forEachPoint(g, [&](int i, const double* x) {
+        flow.x[i] = 0.6 * std::sin(5 * x[1] + 3.5);
+        flow.y[i] = 0.6 * std::cos(4 * x[0] + 4.5);
+        const double q = std::hypot(x[0], x[1]);
+        wall[i] = q >= 0.35 && q <= 0.40;
+        outside[i] = q > 0.40;
+    });
+    for (const Level& l : kLevels) {
+        for (double height : {1.0, 1e4, 1e6}) {
+            SolveResult without;
+            for (bool in_v0 : {false, true}) {   // the wall also raises V0
+                ArrayND start = v0;
+                SolveOptions o = options(1.5, l.accuracy, l.precision);
+                o.obstacle_sdf.resize(g.total_points);
+                for (int i = 0; i < v0.size(); ++i) {
+                    o.obstacle_sdf[i] = wall[i] ? height : -height;
+                    if (in_v0 && wall[i]) start[i] = height;
+                }
+                const SolveResult r = hjb::gpu::solveGPU_Drifter(g, start, o, flow.x, flow.y, 1.0, 0.0);
+                int leaked = 0, lowered = 0, inside = 0;
+                for (int i = 0; i < v0.size(); ++i) {
+                    const bool reached = std::isfinite(r.ttr[i]) || r.final_data[i] <= 0;
+                    leaked += outside[i] && reached;
+                    inside += !outside[i] && !wall[i] && reached;
+                    lowered += wall[i] && r.final_data[i] != height;
+                }
+                if (in_v0) CHECK(differences(r.final_data, without.final_data) == 0, "%s, height %g: V0 inside the wall has no effect", l.name, height);
+                else without = r;
+                CHECK(leaked == 0 && lowered == 0 && inside > 1000,
+                      "%s, height %g%s: %d cells reached outside, %d inside, V below the obstacle in %d cells",
+                      l.name, height, in_v0 ? " also in V0" : "", leaked, inside, lowered);
+            }
+        }
+    }
+}
+
+// V0 may be cut off at any positive value. It must not jump to one.
+HJB_TEST(drifter_v0_with_a_ceiling) {
+    const Grid g = square(101);
+    const Vec2 w{0.4, 0.0};
+    const Flow flow(g, w);
+    const ArrayND distance = hjb::shapeSphere(g, {0, 0}, 0.1);
+    ArrayND v0 = distance;
+    for (int i = 0; i < v0.size(); ++i) v0[i] = std::min(v0[i], 0.3);
+    for (const Level& l : kLevels) {
+        const SolveOptions o = options(0.6, l.accuracy, l.precision);
+        const SolveResult ref = hjb::gpu::solveGPU_Drifter(g, distance, o, flow.x, flow.y, 1.0, 0.0);
+        const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, flow.x, flow.y, 1.0, 0.0);
+        int differ = 0;
+        for (int i = 0; i < v0.size(); ++i) differ += std::isfinite(r.ttr[i]) != std::isfinite(ref.ttr[i]);
+        CHECK(differ <= 4, "%s: %d of %d reached cells differ from those of the full distance", l.name, differ, cellsInside(ref.final_data));
+    }
+}
+
+// The start disk of an agent may be as small as 0.71 cells. In a diagonal wind its
+// lowest point passes between the grid points, where all neighbours of a cell can
+// be positive although the disk moves over it. A limiter must not take it for noise.
+HJB_TEST(drifter_smallest_target_in_wind) {
+    const Grid g = square(101);
+    const Vec2 w{std::sqrt(0.5), std::sqrt(0.5)}, p{0.4, 0.4};
+    const Flow flow(g, w);
+    const double r0 = 0.71 * g.dx[0], a = 0.2;
+    const ArrayND v0 = hjb::shapeSphere(g, {p.x, p.y}, r0);
+    for (Precision precision : {Precision::FP32, Precision::FP64}) {
+        for (double cfl : {0.75, 1.0}) {
+            SolveOptions o = options(0.6, AccuracyLevel::VeryHigh, precision);
+            o.factorCFL = cfl;
+            const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, flow.x, flow.y, a, 0.0);
+            const TtrErrors e = ttrErrors(g, r, 0, 0.6, 0.6, [&](const double* x) { return arrivalTime(x[0], x[1], p, w, a, r0); });
+            CHECK(e.missed < 0.25 && e.early <= 4, "%s, factorCFL %.2f: %.0f %% missed, %d cells too early",
+                  precision == Precision::FP32 ? "FP32" : "FP64", cfl, 100 * e.missed, e.early);
+        }
+    }
+}
+
+// Pure wind carries a smooth V > 0 along without a change of shape, minima included.
+HJB_TEST(drifter_carries_positive_minima) {
+    const Vec2 w{1.0, 0.6};
+    const double T = 0.5;
+    auto wave = [](double x, double y) { return 1.5 + std::sin(2 * M_PI * x) * std::cos(2 * M_PI * y); };
+    double error[2];
+    for (int k : {0, 1}) {
+        const int n = 64 << k;
+        const Grid g = Grid::create(2, {0, 0}, {1, 1}, {n, n}, {P, P});
+        ArrayND v0(g);
+        forEachPoint(g, [&](int i, const double* x) { v0[i] = wave(x[0], x[1]); });
+        SolveOptions o = options(T, AccuracyLevel::VeryHigh, Precision::FP64);
+        o.restrictUpdate = false;
+        const Flow flow(g, w);
+        const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, flow.x, flow.y, 0.0, 0.0);
+        error[k] = 0;
+        forEachPoint(g, [&](int i, const double* x) {
+            error[k] = std::max(error[k], std::fabs(r.final_data[i] - wave(x[0] + w.x * T, x[1] + w.y * T)));
+        });
+    }
+    CHECK(error[1] < 1e-4 && std::log2(error[0] / error[1]) > 2.8, "max error %.1e at 64^2, %.1e at 128^2: order %.1f",
+          error[0], error[1], std::log2(error[0] / error[1]));
+}
+
+// Twelve round obstacles of 5 to 12 cells radius with narrow gaps between them, as
+// signed distances. No cell farther from the target than its radius plus the distance
+// travelled can be reached, whatever happens in the gaps.
+HJB_TEST(drifter_cluttered_map) {
+    const Grid g = square(161, 1.0, C);
+    const Flow still(g, {0, 0});
+    const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.1);
+    std::mt19937 rng(7);
+    auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (rng() / 4294967296.0); };
+    for (const Level& l : kLevels) {
+        int wrong = 0, reached = 0;
+        for (int map = 0; map < 10; ++map) {
+            std::array<Vec2, 12> c;
+            std::array<double, 12> radius;
+            for (int k = 0; k < 12; ++k) {
+                radius[k] = uniform(5, 12) * g.dx[0];
+                do c[k] = {uniform(-0.9, 0.9), uniform(-0.9, 0.9)}; while (std::hypot(c[k].x, c[k].y) < 0.15 + radius[k]);
+            }
+            SolveOptions o = options(0.3, l.accuracy, l.precision);
+            o.obstacle_sdf.assign(g.total_points, -kInf);
+            forEachPoint(g, [&](int i, const double* x) {
+                for (int k = 0; k < 12; ++k)
+                    o.obstacle_sdf[i] = std::max(o.obstacle_sdf[i], radius[k] - std::hypot(x[0] - c[k].x, x[1] - c[k].y));
+            });
+            const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, still.x, still.y, 1.0, 0.0);
+            for (int i = 0; i < v0.size(); ++i) {
+                reached += r.final_data[i] <= 0;
+                wrong += r.final_data[i] <= 0 && v0[i] > 0.3 + 2 * g.dx[0];
+            }
+        }
+        CHECK(wrong == 0 && reached > 20000, "%s: %d cells reached in ten maps, %d of them out of reach", l.name, reached, wrong);
     }
 }
 
