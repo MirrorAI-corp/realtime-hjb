@@ -181,10 +181,13 @@ HJB_TEST(drifter_with_stronger_disturbance) {
     const Grid g = square(101);
     const Vec2 w{1.0, 0.3};
     const Flow flow(g, w);
-    const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.2);
+    // No grid point lies on this circle. With 0.2 twelve do, and whether they are
+    // in the target depends on the last bit, which differs between x86-64 and arm64.
+    const double radius = 0.21;
+    const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, radius);
     for (const Level& l : kLevels) {
         const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, options(0.25, l.accuracy, l.precision), flow.x, flow.y, 0.5, 1.0);
-        const TtrErrors e = ttrErrors(g, r, 0, 0.25, 0.25, [&](const double* x) { return arrivalTime(x[0], x[1], {0, 0}, w, -0.5, 0.2); });
+        const TtrErrors e = ttrErrors(g, r, 0, 0.25, 0.25, [&](const double* x) { return arrivalTime(x[0], x[1], {0, 0}, w, -0.5, radius); });
         const bool high = l.accuracy == AccuracyLevel::VeryHigh;
         CHECK(e.mean < (high ? 2e-4 : 6e-3), "%s: mean TTR error %.5f", l.name, e.mean);
         CHECK(e.missed < (high ? 0.005 : 0.06) && e.early == 0, "%s: %.2f %% missed, %d cells too early", l.name,
