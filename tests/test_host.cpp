@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Mirror AI, Corp.
 
-// Grid, shapes, .npy output and argument checks. No GPU needed: this program
-// makes no CUDA call.
+// Grid, shapes, .npy output, queries at continuous states and argument checks.
+// No GPU needed: this program makes no CUDA call.
 
 #include "harness.hpp"
 
@@ -11,14 +11,27 @@
 #include <array>
 #include <cfloat>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <random>
 
 using namespace test;
+
+// Counts heap allocations, for the functions that promise to make none. Not
+// inlined, because GCC then warns about free() on memory from operator new.
+static long g_allocations = 0;
+__attribute__((noinline)) void* operator new(std::size_t n) {
+    ++g_allocations;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -227,6 +240,169 @@ HJB_TEST(npy_reports_failures) {
     CHECK(rejects([&] { hjb::writeNpy("/dev/null", v.data(), {1 << 30, 1 << 30}); }, "large"), "2^60 values");
     CHECK(rejects([&] { hjb::writeNpy("/dev/null", v.data(), {2, -1}); }, "negative"), "negative dimension");
     CHECK(rejects([&] { hjb::writeNpy("/dev/null", nullptr, {2, 1}); }, "null"), "null data");
+}
+
+// ---- queries at a continuous state -------------------------------------------
+
+HJB_TEST(query_contains) {
+    hjb::Grid g = hjb::Grid::create(2, {-1, 0}, {1, 2 * M_PI}, {21, 16}, {E, P});
+    CHECK(hjb::contains(g, {-1, 0}) && hjb::contains(g, {1, 0}), "both ends of a non-periodic dimension");
+    CHECK(!hjb::contains(g, {1.0001, 0}) && !hjb::contains(g, {-1.0001, 0}), "just outside");
+    CHECK(hjb::contains(g, {0, -100}) && hjb::contains(g, {0, 1e9}), "any finite value of a periodic dimension");
+    CHECK(!hjb::contains(g, {kNaN, 0}) && !hjb::contains(g, {0, kNaN}), "NaN");
+    CHECK(!hjb::contains(g, {kInf, 0}) && !hjb::contains(g, {0, -kInf}), "infinity");
+    CHECK(hjb::contains(g, {0, 0, kNaN, kNaN}), "entries beyond grid.dim are ignored");
+    int outside = 0;
+    for (int n = 2; n < 400; ++n) {
+        hjb::Grid h = line(-0.7, 0.1, n);
+        for (int i = 0; i < n; ++i) outside += !hjb::contains(h, {h.coord(0, i)});
+    }
+    CHECK(outside == 0, "%d of the points of 398 grids are outside their own grid", outside);
+}
+
+// Multilinear interpolation and central differences are exact for V linear in x.
+HJB_TEST(query_is_exact_for_linear_fields) {
+    const double slope[4] = {2, -3, 0.5, 4};
+    for (int dim = 1; dim <= 4; ++dim) {
+        hjb::Grid g = hjb::Grid::create(dim, {-1, -2, 0, 5}, {1, 2, 0.5, 6}, {7, 2, 9, 6}, {E, E, C, E});
+        auto exact = [&](const double* x) {
+            double v = 1;
+            for (int d = 0; d < dim; ++d) v += slope[d] * x[d];
+            return v;
+        };
+        hjb::ArrayND f = sample(g, exact);
+        double e_value = 0, e_gradient = 0;
+        for (int k = 0; k < 2000; ++k) {
+            State x{};
+            // Every fourth coordinate is an end of the axis.
+            for (int d = 0; d < dim; ++d)
+                x[d] = k % 4 ? uniform(g.min[d], g.max[d]) : (k >> d & 4 ? g.min[d] : g.max[d]);
+            e_value = std::fmax(e_value, std::fabs(hjb::valueAt(g, f, x) - exact(x.data())));
+            const State p = hjb::gradientAt(g, f, x);
+            for (int d = 0; d < 4; ++d) e_gradient = std::fmax(e_gradient, std::fabs(p[d] - (d < dim ? slope[d] : 0)));
+        }
+        CHECK(e_value < 1e-13 && e_gradient < 1e-12, "%dD: largest error of the value %.1e, of the gradient %.1e",
+              dim, e_value, e_gradient);
+    }
+}
+
+// V = sin(psi). Linear interpolation errs by at most h^2 / 8, the interpolated
+// central difference by at most h^2 / 6 + h^2 / 8.
+HJB_TEST(query_wraps_periodic_dimensions) {
+    hjb::Grid g = line(0, 2 * M_PI, 64, P);
+    const double h2 = g.dx[0] * g.dx[0];
+    hjb::ArrayND f = sample(g, [](const double* x) { return std::sin(x[0]); });
+    double e_value = 0, e_gradient = 0;
+    for (int k = 0; k < 5000; ++k) {
+        const double x = uniform(-20, 20);
+        e_value = std::fmax(e_value, std::fabs(hjb::valueAt(g, f, {x}) - std::sin(x)));
+        e_gradient = std::fmax(e_gradient, std::fabs(hjb::gradientAt(g, f, {x})[0] - std::cos(x)));
+    }
+    CHECK(e_value < 1.01 * h2 / 8, "value: largest error %.2e, bound %.2e", e_value, h2 / 8);
+    CHECK(e_gradient < 1.01 * h2 * 7 / 24, "gradient: largest error %.2e, bound %.2e", e_gradient, h2 * 7 / 24);
+    // Between the last point and the first one a period later.
+    const double seam = 2 * M_PI - 0.25 * g.dx[0], expect = 0.25 * f[63] + 0.75 * f[0];
+    CHECK(std::fabs(hjb::valueAt(g, f, {seam}) - expect) < 1e-14, "across the seam: %.6f, exact %.6f",
+          hjb::valueAt(g, f, {seam}), expect);
+    CHECK(std::fabs(hjb::valueAt(g, f, {-1e-17}) - f[0]) < 1e-15, "a rounding error below the seam");
+    CHECK(std::isfinite(hjb::valueAt(g, f, {1e300})), "a huge angle still gives a value");
+}
+
+// Signed distance to a disk of radius 0.5: closed form for value and gradient.
+HJB_TEST(query_error_near_the_zero_level) {
+    double previous = 0;
+    for (int n : {51, 101}) {
+        hjb::Grid g = square(n);
+        const double h2 = g.dx[0] * g.dx[0];
+        hjb::ArrayND f = hjb::shapeSphere(g, {0, 0}, 0.5);
+        double low = 0, high = 0, e_gradient = 0;
+        for (int k = 0; k < 20000; ++k) {
+            const double r = uniform(0.4, 0.6), a = uniform(0, 2 * M_PI), x = r * std::cos(a), y = r * std::sin(a);
+            const double e = hjb::valueAt(g, f, {x, y}) - (r - 0.5);
+            low = std::fmin(low, e);
+            high = std::fmax(high, e);
+            const State p = hjb::gradientAt(g, f, {x, y});
+            e_gradient = std::fmax(e_gradient, std::hypot(p[0] - std::cos(a), p[1] - std::sin(a)));
+        }
+        // V is convex, so the interpolant lies above it, by at most
+        // h^2 / 8 * laplacian(V) = h^2 / (8 r), with r >= 0.36 in the cells used.
+        CHECK(low > -1e-14 && high < h2 / (8 * 0.36), "N = %d: error between %.1e and %.2e, bound %.2e", n, low, high,
+              h2 / (8 * 0.36));
+        // The third derivatives of V are of the order 1 / r^2.
+        CHECK(e_gradient < 2.5 * h2, "N = %d: largest gradient error %.2e = %.2f h^2", n, e_gradient, e_gradient / h2);
+        if (previous > 0) CHECK(near(previous / high, 4.0, 0.1), "second order: error ratio %.2f", previous / high);
+        previous = high;
+    }
+}
+
+// V = |x| has a kink at 0 where the gradient jumps from -1 to 1.
+HJB_TEST(query_gradient_at_a_kink) {
+    hjb::Grid g = line(-1, 1, 21);   // spacing 0.1
+    hjb::ArrayND f = sample(g, [](const double* x) { return std::fabs(x[0]); });
+    CHECK(std::fabs(hjb::gradientAt(g, f, {0.0})[0]) < 1e-12, "on the kink both sides average to 0");
+    CHECK(std::fabs(hjb::gradientAt(g, f, {0.05})[0] - 0.5) < 1e-12, "half a cell away: %.3f, exact 1",
+          hjb::gradientAt(g, f, {0.05})[0]);
+    CHECK(std::fabs(hjb::gradientAt(g, f, {0.1})[0] - 1) < 1e-12, "one cell away the gradient is exact in 1D");
+}
+
+// Time-to-reach at unit speed: |x| where reached (|x| <= 0.5), +inf elsewhere.
+HJB_TEST(query_in_a_time_to_reach_map) {
+    hjb::Grid g = line(-1, 1, 21);
+    hjb::ArrayND ttr = sample(g, [](const double* x) { return std::fabs(x[0]) < 0.51 ? std::fabs(x[0]) : kInf; });
+    CHECK(std::fabs(hjb::valueAt(g, ttr, {0.43}) - 0.43) < 1e-12, "inside the reached region");
+    CHECK(std::fabs(hjb::valueAt(g, ttr, {0.5}) - 0.5) < 1e-12, "at the last reached point, next to +inf");
+    CHECK(hjb::valueAt(g, ttr, {0.51}) == kInf, "between a reached and an unreached point");
+    CHECK(hjb::valueAt(g, ttr, {0.9}) == kInf, "outside the reached region");
+    CHECK(std::fabs(hjb::gradientAt(g, ttr, {-0.45})[0] + 1) < 1e-12 &&
+          std::fabs(hjb::gradientAt(g, ttr, {0.45})[0] - 1) < 1e-12, "one-sided gradient next to +inf");
+    CHECK(rejects([&] { hjb::gradientAt(g, ttr, {0.51}); }, "gradientAt"), "no gradient at the edge");
+    CHECK(rejects([&] { hjb::gradientAt(g, ttr, {0.9}); }, "gradientAt"), "no gradient outside");
+
+    // Coordinates far from the origin, where (x - min) / dx is only good to
+    // 1e-8: a point must not pick up the +inf stored next to it.
+    hjb::Grid far = line(5e6, 5e6 + 100, 1001);
+    hjb::ArrayND comb(far);
+    int wrong = 0;
+    for (int i = 0; i < far.total_points; ++i) comb[i] = i % 2 ? kInf : 1.0;
+    for (int i = 0; i < far.total_points; i += 2) wrong += !near(hjb::valueAt(far, comb, {far.coord(0, i)}), 1.0, 1e-6);
+    CHECK(wrong == 0, "%d of 501 grid points do not give their own value", wrong);
+}
+
+HJB_TEST(query_rejects_what_it_cannot_answer) {
+    hjb::Grid g = square(11);
+    hjb::ArrayND f = hjb::shapeSphere(g, {0, 0}, 0.5);
+    for (const State& x : {State{1.01, 0}, State{0, -1.01}, State{kNaN, 0}, State{0, kInf}, State{0, -kInf}})
+        CHECK(throws<std::out_of_range>([&] { hjb::valueAt(g, f, x); }) &&
+              throws<std::out_of_range>([&] { hjb::gradientAt(g, f, x); }), "state (%g, %g)", x[0], x[1]);
+    for (int size : {0, 120, 122}) {
+        const hjb::ArrayND wrong(size);
+        CHECK(rejects([&] { hjb::valueAt(g, wrong, {0, 0}); }, "121 points") &&
+              rejects([&] { hjb::gradientAt(g, wrong, {0, 0}); }, "121 points"), "field with %d entries", size);
+    }
+    f[g.flatIndex2D(5, 5)] = kNaN;
+    CHECK(rejects([&] { hjb::valueAt(g, f, {0.05, 0.05}); }, "NaN"), "NaN in the field is not returned");
+    CHECK(rejects([&] { hjb::gradientAt(g, f, {0.25, 0.0}); }, "NaN"), "nor used in a difference");
+    CHECK(std::isfinite(hjb::valueAt(g, f, {0.7, 0.7})), "and does not matter elsewhere");
+    const hjb::Grid none;
+    CHECK(rejects([&] { hjb::valueAt(none, hjb::ArrayND(), {}); }, "Grid::create"), "default-constructed grid");
+    CHECK(!hjb::contains(none, {}), "a default-constructed grid contains nothing");
+    hjb::Grid changed = g;
+    changed.N[1] = 1000;
+    CHECK(rejects([&] { hjb::valueAt(changed, hjb::ArrayND(g), {0, 0}); }, "entries"), "N changed after create");
+}
+
+HJB_TEST(query_allocates_nothing) {
+    hjb::Grid g = hjb::Grid::create(4, {-1, -1, -1, 0}, {1, 1, 1, 6}, {7, 8, 9, 6}, {E, E, E, P});
+    hjb::ArrayND f(g);
+    f.fill(1.0);
+    double sum = 0;
+    const long before = g_allocations;
+    for (int k = 0; k < 1000; ++k) {
+        const State x{0.1, 0.2, -0.3, 0.01 * k};
+        if (hjb::contains(g, x)) sum += hjb::valueAt(g, f, x) + hjb::gradientAt(g, f, x)[3];
+    }
+    CHECK(g_allocations == before && near(sum, 1000.0, 1e-9), "%ld heap allocations in 3000 queries",
+          g_allocations - before);
 }
 
 // ---- argument checks of the solvers ------------------------------------------

@@ -37,6 +37,7 @@ configure_file(cmake/version.hpp.in ${PROJECT_BINARY_DIR}/include/hjb/version.hp
 add_library(hjb STATIC
     src/core/grid.cpp
     src/core/array_nd.cpp
+    src/core/query.cpp
     src/io/npy_writer.cpp
     src/level_set/shapes.cpp
     src/detail/validate.cpp

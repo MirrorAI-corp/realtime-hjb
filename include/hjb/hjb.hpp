@@ -4,13 +4,15 @@
 #pragma once
 
 /// Single include for the library: grid and array types, solve options,
-/// initial-value shapes, .npy output, and the GPU solvers.
+/// initial-value shapes, queries at continuous states, .npy output, and the GPU
+/// solvers.
 
 #include "core/types.hpp"
 #include "core/grid.hpp"
 #include "core/array_nd.hpp"
 #include "options.hpp"
 #include "error.hpp"
+#include "query.hpp"
 #include "level_set/shapes.hpp"
 #include "io/npy_writer.hpp"
 #include "solver_gpu.hpp"
