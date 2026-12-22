@@ -253,6 +253,29 @@ HJB_TEST(drifter_sealed_ring_stays_sealed) {
     }
 }
 
+// Wind carries vehicles towards a target at the right edge, so V is negative at
+// that edge and rises outwards. ExtrapolateClamped must continue the rise: with
+// constant ghost values the outside of the edge would act as a target, and
+// everything that drifts there would count as reached.
+HJB_TEST(drifter_clamped_edge_in_outward_wind) {
+    const Grid g = square(101, 1.0, C);
+    const Vec2 w{1.0, 0.0};
+    const Flow flow(g, w);
+    const ArrayND v0 = hjb::shapeSphere(g, {0.9, 0.0}, 0.2);
+    for (const Level& l : kLevels) {
+        const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, options(2.0, l.accuracy, l.precision), flow.x, flow.y, 0.5, 0.0);
+        int due = 0, missed = 0, wrong = 0;
+        forEachPoint(g, [&](int i, const double* x) {
+            const bool exact = arrivalTime(x[0], x[1], {0.9, 0.0}, w, 0.5, 0.2) <= 2.0, reached = std::isfinite(r.ttr[i]);
+            due += exact;
+            missed += exact && !reached;
+            wrong += reached && !exact;
+        });
+        CHECK(due > 7000 && missed <= 10 && wrong <= 50, "%s: %d cells reached that are out of reach, %d of %d missed",
+              l.name, wrong, missed, due);
+    }
+}
+
 // Wall across the domain with an opening at the top, still air. The shortest
 // path behind the wall bends at its corner.
 HJB_TEST(drifter_obstacle_and_target_terms) {

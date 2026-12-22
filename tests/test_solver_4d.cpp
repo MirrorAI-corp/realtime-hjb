@@ -458,9 +458,10 @@ HJB_TEST(pe4d_periodic_axes) {
 }
 
 // |V0| = 1.5 - x along one agent's axis, so the goal lies outside the grid. The
-// linear rule lets the agent run there, the clamped rule stops it at the edge, and
-// a wall at x = 0.5 stops it at the last free point before. An agent that is
-// stopped where |V0| = floor gives |V| = max(floor, |V0| - t).
+// linear rule lets the agent run there. The clamped rule stops the pursuer at the
+// edge, where V > 0 falls outwards, but not the evader, for whom V < 0 rises. A wall
+// at x = 0.5 stops both at the last free point before. An agent that is stopped
+// where |V0| = floor gives |V| = max(floor, |V0| - t).
 HJB_TEST(pe4d_boundary_rules) {
     const int N = 13;
     const double t = 0.4, h = 2.0 / (N - 1);
@@ -479,7 +480,7 @@ HJB_TEST(pe4d_boundary_rules) {
                 const hjb::SolveResult s = solveGPU_PursuitEvasion4D(g, v0, o, 1.0, 1.0, mask);
                 forEachPoint(g, [&](int i, const double* x) {
                     if (walls && mask[i] != 0) return;
-                    double floor = b == E ? -kInf : 0.5;
+                    double floor = b == C && axis < 2 ? 0.5 : -kInf;
                     if (walls && x[axis] < 0.5) floor = 1.5 - (0.5 - h);
                     const double exact = std::max(floor, 1.5 - x[axis] - t);
                     worst[b == C] = std::max(worst[b == C], std::fabs(sign * s.final_data[i] - exact));

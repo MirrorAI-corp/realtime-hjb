@@ -26,12 +26,14 @@ inline int boundaryCode(BoundaryType b) {
 
 /// Change of V per grid step beyond the edge of an axis. `edge` is the last
 /// value inside the domain and `inner` its neighbour. kLinear continues the
-/// line through the two; kClamped does too, unless that would move V towards
-/// zero, in which case the ghost values stay at `edge`.
+/// line through the two. kClamped does too, unless V is positive and falls
+/// outwards: the line would reach zero there and act as a target, so the ghost
+/// values stay at `edge`. A negative V that rises must keep rising, because
+/// constant ghost values would continue the target beyond the edge.
 template <typename T>
 __device__ __forceinline__ T ghost_slope(T edge, T inner, int bdry) {
     T s = edge - inner;
-    if (bdry == kClamped && ((edge > T(0) && s < T(0)) || (edge < T(0) && s > T(0)))) s = T(0);
+    if (bdry == kClamped && edge > T(0) && s < T(0)) s = T(0);
     return s;
 }
 
@@ -105,7 +107,7 @@ __device__ __forceinline__ void fetch7(const T* __restrict__ V, int idxc, int N,
 /// product would overflow. In FP32 those products grow with the eighth power of
 /// the gradient and overflow from |grad V| of about 1e4, so there each weight is
 /// formed as a ratio to the smallest indicator. The results are good to a few
-/// units of round-off up to |grad V| of about 1e17 in FP32 and 1e38 in FP64.
+/// units of round-off up to |grad V| of about 1e17 in FP32 and 1e33 in FP64.
 /// Beyond that the indicators overflow: the FP32 weights lose accuracy over one
 /// decade, then both forms give NaN, which downloadValue() reports.
 template <typename T>

@@ -48,10 +48,10 @@ enum class BoundaryType {
     Extrapolate,
     /// Wrap around, for angles and other cyclic coordinates.
     Periodic,
-    /// Like Extrapolate, but V never moves towards zero beyond the edge, so
-    /// nothing outside the grid can act as a target. Use it for reach problems
-    /// where the target or the vehicle is enclosed by obstacles. It can miss
-    /// states that are only reachable by leaving the grid.
+    /// Like Extrapolate, but a positive V that falls towards the edge stays
+    /// constant beyond it, so nothing outside the grid can act as a target. Use
+    /// it for reach problems where the target or the vehicle is enclosed by
+    /// obstacles. It can miss states that are only reachable by leaving the grid.
     ExtrapolateClamped
 };
 
