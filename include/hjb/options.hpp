@@ -38,6 +38,7 @@ struct SolveOptions {
     double tMax = 1.0;
 
     /// Record, for every cell, the first time V becomes <= 0 (SolveResult::ttr).
+    /// Labels do not need it: they are the same without.
     bool computeTTR = true;
 
     /// Keep V non-increasing over time, V <- min(V_new, V_old) after each
@@ -69,11 +70,27 @@ struct SolveOptions {
     double value_clip_hi = 50.0;
 
     /// Optional agent labels for capture-basin (Voronoi) partitioning, drifter
-    /// solver only. Give each cell inside an agent's initial set (V0 <= 0) that
-    /// agent's id and every other cell kVoronoiLabelInvalid. The solver carries
-    /// the labels with the front, so one solve from the union of all agents'
-    /// initial sets returns which agent reaches each cell first
-    /// (SolveResult::labels). Empty disables labelling.
+    /// solver only. One solve from the union of all agents' initial sets then
+    /// returns which agent each cell belongs to (SolveResult::labels). Empty
+    /// disables labelling; otherwise one entry per grid cell:
+    /// - every cell with initial_data <= 0: the id of the agent it belongs to;
+    /// - every other cell: kVoronoiLabelInvalid.
+    ///
+    /// The partition follows the time-to-reach, so its direction matters. With
+    /// the flow w as given, agent k gets the cells from which a vehicle reaches
+    /// k's set first. For "which agent gets here first", starting from the
+    /// agents' positions, pass the negated flow (-w), as examples/wildfire
+    /// does. In wind the two partitions are very different.
+    ///
+    /// All agents share the solve's a_max and b_max. Each agent's set must
+    /// contain at least one grid point, so make it a disk with a radius of at
+    /// least 0.71 of the grid spacing (0.71 is half the diagonal of a cell).
+    ///
+    /// Throws std::invalid_argument for a wrong length, for a cell with
+    /// initial_data <= 0 without a label (put a target that belongs to no agent
+    /// into target_sdf), and for an agent whose cells all have
+    /// initial_data > 0. The solver cannot notice an agent that owns no cell at
+    /// all.
     std::vector<std::uint16_t> initial_labels;
 };
 
@@ -86,8 +103,17 @@ struct SolveResult {
     ArrayND final_data;
     /// Time actually reached (equals tMax unless the solve stopped early).
     double final_time = 0.0;
-    /// Agent label per cell (drifter solver with initial_labels only).
-    /// Cells no agent reaches keep kVoronoiLabelInvalid.
+    /// Agent label per cell (drifter solver with initial_labels only): the
+    /// agent whose initial set the optimal trajectory from the cell ends in,
+    /// which is the agent with the shortest time-to-reach (for a_max >= b_max).
+    /// Close to the border between two agents, where both need nearly the same
+    /// time, either may be returned.
+    ///
+    /// kVoronoiLabelInvalid where no agent is reached: the cell is not reached
+    /// within tMax (ttr is +inf), or is reached from something else than an
+    /// agent's set (ttr is finite). That can be a target_sdf without a label,
+    /// linear extrapolation at the edge of the grid (see BoundaryType), or a
+    /// front that seeped through an obstacle a few cells thick.
     std::vector<std::uint16_t> labels;
 };
 
