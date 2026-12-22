@@ -33,6 +33,7 @@ A solver throws `std::invalid_argument`, before any GPU work, for
 - NaN or infinity in the inputs, also a number too large for FP32 in an FP32
   solve. `obstacle_sdf` may be -infinity and `target_sdf` +infinity where they
   have no effect;
+- an `obstacle_sdf` that is positive everywhere, which leaves no free cell;
 - a negative speed, input bound or `tMax`, a `factorCFL` outside (0, 1], or a
   horizon that needs more than 1e8 time steps.
 
@@ -201,9 +202,9 @@ in `src/detail/`:
   `initial_data` and the options, `field()` and `speed()` your own inputs, and
   `timeStep()` turns the sum of the bounds divided by dx_i into the largest
   stable dt.
-- `obstacle_height.hpp`: `ObstacleHeight` limits the height of `obstacle_sdf` during
-  the solve. Pass its `value()` to `initState()` and call its `restore()` after
-  `downloadValue()`.
+- `obstacle_term.hpp`: `ObstacleTerm` replaces masks by signed distances. Upload its
+  `initialData()` and `values()`, pass its `height()` to `initState()` and call its
+  `restore()` after `downloadValue()`.
 - `runtime.cuh`: `Session` owns the stream and the device memory of one solve.
   `upload()`, `alloc()` and `download()` move arrays, `initState()` applies the
   constraints to V0 and starts the TTR, and `downloadValue()` throws if V is not

@@ -33,11 +33,15 @@ closed form gives one.
   the solve returned V0 as its result. The drifter tube for V0 = +-1000 (inside,
   outside) at 200^2 had 316 cells, as many as V0; now 29254. The Air3D tube for V0
   times 1e4 had 7341 cells, now 11195.
-- **Obstacles given as tall masks.** During the solve an obstacle counts as no higher
-  than the largest |V0| outside it, so a mask of 1e6 does no more harm than one of
-  that height. Masks of any height still make WENO5 report cells as reached that are
-  not, as 0.1.2 did in FP64. (In FP32 its front froze beside masks of 1000 and more.)
-  Pass signed distances, as the name `obstacle_sdf` says; the docs now explain why.
+- **Obstacles given as masks, cost maps or distances in other units.** Beside an
+  obstacle much steeper than V0, such as +1 inside and -1 outside, WENO5 reported cells
+  as reached that are too far away or sealed off: in 63 of 150 test problems with masks
+  of 1e6 (in FP32, 0.1.2 instead froze its front beside masks of 1000 and more). The
+  solvers now use only the sign of such an `obstacle_sdf` and solve with the signed
+  distance to the same cells, which gave none in those problems. An `obstacle_sdf`
+  between a quarter and 6 times as steep as V0 is used as before. Solves with obstacles
+  take longer for it: 0.7 ms on a 200^2 grid and 9 ms on 101^3, or 1.1 and 53 ms if the
+  distance has to be computed.
 - **Obstacles that cover part of a target.** The obstacle now wins, also at time 0.
   The order is max(obstacle_sdf, min(target_sdf, V)); it was min(target_sdf, max(V,
   obstacle_sdf)). A target covered by an obstacle one cell larger let 7123 cells be
@@ -61,9 +65,9 @@ not change.
 - **Arguments are checked** before any GPU work, and unusable ones throw
   `std::invalid_argument`: arrays of the wrong length (0.1.2 ignored a wrong
   `obstacle_sdf`, `target_sdf`, `wall_mask`, `ego_speed_map` or `initial_labels`),
-  NaN and infinity, negative speeds, `factorCFL` outside (0, 1], labels that would
-  give a wrong partition, and `obstacle_sdf` or `target_sdf` for the 4D solver,
-  which never read them.
+  NaN and infinity, an obstacle that covers the whole grid, negative speeds,
+  `factorCFL` outside (0, 1], labels that would give a wrong partition, and
+  `obstacle_sdf` or `target_sdf` for the 4D solver, which never read them.
 - The heading axis of Air3D must be periodic and span 2 pi. Other axes gave a wrong
   tube.
 - `SolveResult::ttr` is empty when `computeTTR` is false, for all solvers.

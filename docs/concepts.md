@@ -193,31 +193,45 @@ for (int i = 0; i < grid.total_points; ++i) opts.obstacle_sdf[i] = -wall[i];
 
 For several obstacles, take the largest value at each cell.
 
-**Pass a signed distance, not a mask** such as +1 inside and -1 outside, whatever its
-height. Next to the jump of a mask, WENO5 creates targets where there are none, above
-all in gaps and corridors up to 4 cells wide. The table counts the runs in which
-cells were reported as reached although they are too far away or sealed off, for the
-same obstacles in both forms on a 201^2 grid:
+**Pass a signed distance if you have one, in the units of V0.** Other obstacle terms work
+too, for example a mask of +1 inside and -1 outside, a cost map minus its threshold, or
+a distance in pixels. Beside an obstacle much steeper than V0, WENO5 would create
+targets where there are none, and through a much flatter one the front would pass thin
+walls. So the solver compares the steepness of `obstacle_sdf` where it crosses zero
+with that of V0. From a quarter of that of V0 to 6 times, it is used as it is. Otherwise
+the solver keeps only the sign and solves with the signed distance to the same cells. It
+does so too if V0 jumps at the obstacle.
 
-| Obstacles | Mask | Signed distance |
+That distance knows the boundary only to half a cell, and all of this takes time on the
+host in every solve with obstacles:
+
+| Grid | Comparison only | With the distance |
 |---|---|---|
-| 10 to 40 discs at random positions | 52 of 60 | 0 of 60 |
-| Corridors 2 to 4 cells wide | 5 of 6 | 0 of 6 |
-| 5-cell walls with doorways 2 and 3 cells wide | 2 of 2 | 0 of 2 |
-| Sealed room, walls 2 to 6 cells thick | 4 of 80 | 0 of 80 |
+| 200^2 | 0.7 ms | 1.1 ms |
+| 500^2 | 1.8 ms | 7.5 ms |
+| 51^3 | 1.2 ms | 5.7 ms |
+| 101^3 | 9.3 ms | 53 ms |
 
-A mask becomes a signed distance with a distance transform, for example
-`scipy.ndimage.distance_transform_edt`: the distance to the nearest free cell less
-half a cell inside the obstacle, minus the distance to the nearest obstacle cell
-plus half a cell outside. In the same runs that failed once, for a slanted wall 2
-cells thick.
+In a control loop with a fixed map, compute the distance once and pass it.
 
-Two solvers differ:
+The table counts the runs in which cells were reported as reached although they are
+too far away or sealed off, on a 201^2 grid. "Others" are eight more forms of the same
+obstacles, from distances in pixels to noisy and blurred masks:
 
-- **Air3D**: the tube is the unsafe set, so `obstacle_sdf` would report the
-  states inside the region as safe. Put a further unsafe region into V0 instead,
-  with `std::min(collision[i], region[i])`.
-- **4D**: `obstacle_sdf` and `target_sdf` are rejected. Use `wall_mask`.
+| Obstacles | Mask, used as it is | Mask, converted | Signed distance | Others |
+|---|---|---|---|---|
+| 10 to 40 discs at random positions | 52 of 60 | 0 of 60 | 0 of 60 | 0 of 480 |
+| Corridors 2 to 5 cells wide | 5 of 8 | 0 of 8 | 0 of 8 | 0 of 64 |
+| 5-cell walls with doorways 2 and 3 cells wide | 2 of 2 | 0 of 2 | 0 of 2 | 0 of 16 |
+| Sealed room, walls 2 to 6 cells thick | 4 of 80 | 0 of 80 | 0 of 80 | 0 of 640 |
+
+Low masks, 0.3 to 6 times as steep as V0, are used as they are. In the same problems
+they gave no such cells either (nine heights, 1350 runs).
+
+Inside an obstacle the returned V is at least `obstacle_sdf`. Behind one, only its sign
+and the TTR mean something: V there can be as low as the obstacle is high in the solve,
+which for a thin wall is a fraction of a cell. A margin such as V <= half a cell then
+counts everything behind the wall as inside the set.
 
 WENO5 can let the front through an obstacle, and then cells that cannot reach the
 target are reported as reached. The table counts the runs in which this happened,
@@ -263,12 +277,8 @@ There are two choices.
 moves straight out of the domain. But where V is positive and falls towards the
 edge, the line reaches zero outside the grid, and that acts like a target there.
 Cells that nothing can reach are then reported as reached, starting from the edge.
-We saw this in three situations:
+We saw this in two situations:
 
-- With obstacles near the edge, in any flow. The rule continues the step at the
-  side of an obstacle outwards. In random maps with ten round obstacles, given as
-  masks, some of them at the edge, it happened in 34 of 40, and in 31 with the
-  first-order scheme. With signed distances it did not.
 - Behind obstacles in a non-uniform flow. With an area sealed off by a wall 8
   cells thick and flow components up to 0.8 of the vehicle's speed, it happened in
   9 of 40 random problems within half a crossing of the domain and in 24 of 40

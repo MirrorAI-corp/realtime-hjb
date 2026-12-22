@@ -72,13 +72,17 @@ struct SolveOptions {
     /// initial_data, to the starting values of the time-to-reach and after every
     /// time step.
     ///
-    /// It must be a signed distance or close to one. Beside the jump of a mask
-    /// (+1 inside, -1 outside, or any other height) WENO5 creates targets where
-    /// there are none, and states that nothing can reach are reported as reached.
+    /// Pass a signed distance in the units of initial_data if you have one. If
+    /// obstacle_sdf is much steeper or flatter than initial_data where it crosses
+    /// zero, as a mask or a cost map is, the solve uses only its sign: it takes the
+    /// signed distance to the same cells instead. On the host the comparison costs
+    /// 0.7 ms on a 200 x 200 grid and 9 ms on 101^3, with the distance 1.1 and 53 ms.
+    /// final_data is still at least obstacle_sdf.
     ///
     /// Empty means unused; otherwise the length must equal grid.total_points.
     /// -infinity is allowed where there is no obstacle; NaN and +infinity are
-    /// not. The 4D solver rejects this option and takes wall_mask instead.
+    /// not, and neither is a term that is positive everywhere. The 4D solver
+    /// rejects this option and takes wall_mask instead.
     ///
     /// A cell with obstacle_sdf > 0 is never in the set {V <= 0}. Where that set
     /// is the unsafe one, as in Air3D, this reports the cell as safe. See
