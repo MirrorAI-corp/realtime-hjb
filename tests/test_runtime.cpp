@@ -181,7 +181,7 @@ HJB_TEST(runtime_failed_cuda_calls_throw) {
         p.solve();
         const long calls = cudaCalls() - before;
         std::map<std::string, int> thrown, ignored;
-        int left_behind = 0, stale = 0, bad_retry = 0;
+        int left_behind = 0, stale = 0, bad_retry = 0, without_hint = 0;
         for (long n = 1; n <= calls; ++n) {
             failCudaCall(n);
             bool threw = false;
@@ -189,6 +189,7 @@ HJB_TEST(runtime_failed_cuda_calls_throw) {
                 p.solve();
             } catch (const CudaError& e) {
                 threw = e.code() != cudaSuccess && std::strstr(e.what(), "CUDA error in ");
+                without_hint += e.code() == cudaErrorNoKernelImageForDevice && !std::strstr(e.what(), "CMAKE_CUDA_ARCHITECTURES");
             }
             ++(threw ? thrown : ignored)[failedCudaCall()];
             failCudaCall(0);
@@ -196,16 +197,17 @@ HJB_TEST(runtime_failed_cuda_calls_throw) {
             stale += cudaPeekAtLastError() != cudaSuccess;
             bad_retry += !same(p.solve(), healthy);
         }
-        const int minimum = p.options.computeTTR ? 4 : 3;   // V, two stages or one and the output, TTR
-        CHECK(thrown["cudaMalloc"] >= minimum && ignored["cudaMalloc"] == 0, "%s: %d of %d failed allocations throw CudaError",
-              p.name.c_str(), thrown["cudaMalloc"], thrown["cudaMalloc"] + ignored["cudaMalloc"]);
-        CHECK(thrown["cudaMemcpyAsync"] >= 3 && ignored["cudaMemcpyAsync"] == 0 && thrown["cudaStreamCreateWithFlags"] == 1,
-              "%s: %d of %d failed copies, %d of 1 failed streams", p.name.c_str(), thrown["cudaMemcpyAsync"],
-              thrown["cudaMemcpyAsync"] + ignored["cudaMemcpyAsync"], thrown["cudaStreamCreateWithFlags"]);
-        CHECK(ignored["cudaStreamSynchronize"] <= 1 && ignored["cudaGetLastError"] <= 1 && ignored[""] == 0,
-              "%s: %d of %d failed waits, %d of %d failed launches", p.name.c_str(),
-              thrown["cudaStreamSynchronize"], thrown["cudaStreamSynchronize"] + ignored["cudaStreamSynchronize"],
-              thrown["cudaGetLastError"], thrown["cudaGetLastError"] + ignored["cudaGetLastError"]);
+        const auto throwing = [&](const char* call) {   // "failures that threw / failures"
+            return std::to_string(thrown[call]) + "/" + std::to_string(thrown[call] + ignored[call]);
+        };
+        CHECK(thrown["cudaMalloc"] >= 4 && ignored["cudaMalloc"] == 0 && thrown["cudaStreamCreateWithFlags"] == 1,
+              "%s: failures that throw: %s allocations, %s streams", p.name.c_str(), throwing("cudaMalloc").c_str(),
+              throwing("cudaStreamCreateWithFlags").c_str());
+        CHECK(thrown["cudaMemcpyAsync"] >= 3 && ignored["cudaMemcpyAsync"] == 0 && ignored["cudaStreamSynchronize"] <= 1,
+              "%s: %s copies, %s waits", p.name.c_str(), throwing("cudaMemcpyAsync").c_str(), throwing("cudaStreamSynchronize").c_str());
+        CHECK(thrown["kernel launch"] >= 3 && ignored["kernel launch"] == 0 && ignored["cudaGetLastError"] <= 1 && without_hint == 0,
+              "%s: %s kernel launches, %s error queries", p.name.c_str(), throwing("kernel launch").c_str(), throwing("cudaGetLastError").c_str());
+        CHECK(ignored[""] == 0, "%s: every solve makes the same calls", p.name.c_str());
         CHECK(left_behind == 0 && stale == 0 && bad_retry == 0,
               "%s: after %ld failures, %d left memory or a stream, %d an error, %d a different result of the retry",
               p.name.c_str(), calls, left_behind, stale, bad_retry);
@@ -215,7 +217,7 @@ HJB_TEST(runtime_failed_cuda_calls_throw) {
 HJB_TEST(runtime_memory_does_not_grow) {
     const std::vector<Problem> all = problems();
     solveAll(all);   // loads the kernels
-    const long memory = liveAllocations(), streams = liveStreams(), default_stream = defaultStreamCopies();
+    const long memory = liveAllocations(), streams = liveStreams(), default_stream = defaultStreamUses();
     constexpr int kSolves = 25;
     constexpr long long kMegabyte = 1 << 20;
     long long shrunk = 0;
@@ -232,13 +234,14 @@ HJB_TEST(runtime_memory_does_not_grow) {
     CHECK(shrunk < kMegabyte, "free device memory shrank by %lld bytes over %d solves", shrunk, kSolves * int(all.size()));
     CHECK(liveAllocations() == memory && liveStreams() == streams, "%ld allocations and %ld streams left behind",
           liveAllocations() - memory, liveStreams() - streams);
-    CHECK(defaultStreamCopies() == default_stream, "no copy on the default stream");
+    CHECK(defaultStreamUses() == default_stream, "%ld copies or launches on the default stream", defaultStreamUses() - default_stream);
 }
 
 // V0 fits the precision and the solve can start (tMax = 0 returns V0), but the
 // squares of the gradients overflow in the time loop. NaN fails the test V <= 0,
 // so returning it would read as "not reached", and an obstacle or target term
-// could turn infinity into a plausible value.
+// could turn infinity into a plausible value. A short horizon makes the overflow
+// happen in the last step, where the first-order schemes give infinity, not NaN.
 HJB_TEST(runtime_overflow_during_the_solve_throws) {
     for (const Problem& p : problems()) {
         const SolveResult before = p.solve();
@@ -251,16 +254,18 @@ HJB_TEST(runtime_overflow_during_the_solve_throws) {
             (huge.options.*dropped).clear();
             huge.options.tMax = 0;
             starts += same(huge.solve().final_data.hostVec(), constrainedV0(huge));
-            huge.options.tMax = p.options.tMax;
-            try {
-                huge.solve();
-            } catch (const CudaError&) {
-            } catch (const SolveError& e) {
-                threw += std::strstr(e.what(), "non-finite") != nullptr;
+            for (double tMax : {1e-3 * p.options.tMax, p.options.tMax}) {
+                huge.options.tMax = tMax;
+                try {
+                    huge.solve();
+                } catch (const CudaError&) {
+                } catch (const SolveError& e) {
+                    threw += std::strstr(e.what(), "non-finite") != nullptr;
+                }
             }
         }
-        CHECK(starts == 2 && threw == 2 && same(p.solve(), before), "%s: V0 x %g throws SolveError with an obstacle or a "
-              "target term, the next solve works", p.name.c_str(), scale);
+        CHECK(starts == 2 && threw == 4 && same(p.solve(), before), "%s: V0 x %g: %d of 4 solves throw SolveError, "
+              "the next solve works", p.name.c_str(), scale, threw);
     }
 }
 
@@ -369,5 +374,20 @@ HJB_TEST(runtime_zero_horizon_returns_constrained_v0) {
         CHECK(same(r.final_data.hostVec(), v) && inside > 0, "%s: V is V0 with its constraints, %d cells inside", p.name.c_str(), inside);
         CHECK(wrong_ttr == 0 && wrong_labels == 0 && r.labels.size() == p.options.initial_labels.size(),
               "%s: %d wrong TTR entries, %d wrong labels", p.name.c_str(), wrong_ttr, wrong_labels);
+    }
+}
+
+// Leaving out the time-to-reach changes neither V nor the labels.
+HJB_TEST(runtime_without_ttr) {
+    for (Problem p : problems()) {
+        for (double tMax : {0.0, p.options.tMax}) {
+            p.options.tMax = tMax;
+            p.options.computeTTR = true;
+            SolveResult with = p.solve();
+            p.options.computeTTR = false;
+            const SolveResult without = p.solve();
+            with.ttr = ArrayND();
+            CHECK(same(without, with), "%s, tMax %g: V and labels are the same, ttr has %d entries", p.name.c_str(), tMax, without.ttr.size());
+        }
     }
 }

@@ -3,11 +3,9 @@
 
 // Counts the CUDA calls of the test program and makes chosen ones fail.
 //
-// The linker option --wrap (see CMakeLists.txt) sends every call that the
-// library or a test makes to cudaMalloc, cudaFree, cudaMemcpyAsync, cudaMemcpy,
-// cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamSynchronize or
-// cudaGetLastError through cuda_calls.cpp. A solve makes no other CUDA call
-// except its kernel launches, and those report failures by cudaGetLastError.
+// The linker option --wrap (see CMakeLists.txt) sends the calls that the library
+// or a test makes to the functions listed there through cuda_calls.cpp. A solve
+// makes no other CUDA calls.
 
 #pragma once
 
@@ -31,7 +29,7 @@ const char* failedCudaCall();
 long liveAllocations();
 long liveStreams();
 
-/// Copies that did not use a stream of their own, of all threads together.
-long defaultStreamCopies();
+/// Copies and kernel launches on the default stream, of all threads together.
+long defaultStreamUses();
 
 } // namespace test

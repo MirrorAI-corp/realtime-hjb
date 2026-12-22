@@ -10,14 +10,14 @@ set_tests_properties(host PROPERTIES LABELS host)
 # The solvers, against closed-form solutions where they exist. Needs a GPU.
 add_executable(hjb_tests main.cpp
     test_solver_2d.cpp test_solver_drifter.cpp test_solver_3d.cpp test_solver_4d.cpp
-    test_runtime.cpp cuda_calls.cpp)
+    test_schemes.cpp test_runtime.cpp cuda_calls.cpp)
 target_link_libraries(hjb_tests PRIVATE RealtimeHJB::hjb)
 find_package(Threads REQUIRED)
 target_link_libraries(hjb_tests PRIVATE Threads::Threads)
 # Sends the CUDA calls of the program through cuda_calls.cpp, which counts them
 # and can make them fail.
 foreach(function cudaMalloc cudaFree cudaMemcpyAsync cudaMemcpy cudaStreamCreateWithFlags
-        cudaStreamDestroy cudaStreamSynchronize cudaGetLastError)
+        cudaStreamDestroy cudaStreamSynchronize cudaGetLastError __cudaPushCallConfiguration)
     target_link_options(hjb_tests PRIVATE "LINKER:--wrap=${function}")
 endforeach()
 if(HJB_PE4D_GLOBAL_LF)   # more dissipation, so wider accuracy limits in the 4D tests
