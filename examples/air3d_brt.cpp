@@ -10,21 +10,20 @@
 // The BRT at horizon T is every relative state from which the pursuer can force
 // a collision within T seconds, whatever the evader does.
 //
-// Usage: air3d_brt [N] [fp64]      (default N = 51, FP32)
+// Usage: air3d_brt [N] [fp32|fp64]      (default N = 51, FP32)
 // Output: air3d_V.npy, the value function at t = T (shape N x N x N).
 
 #include <hjb/hjb.hpp>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <stdexcept>
+#include <string>
 
-int main(int argc, char** argv) {
-    const int N = argc > 1 ? std::atoi(argv[1]) : 51;
-    const bool fp64 = argc > 2 && std::strcmp(argv[2], "fp64") == 0;
-
+static void solve(int N, bool fp64) {
     // Relative state (x, y, psi): x and y in metres, psi the relative heading.
     // psi wraps around, so its boundary is periodic.
     using hjb::BoundaryType;
@@ -54,7 +53,55 @@ int main(int argc, char** argv) {
 
     std::printf("Air3D BRT, N=%d, %s: %d of %d cells in the tube, solved in %.2f ms\n",
                 N, fp64 ? "FP64" : "FP32", inside, grid.total_points, ms);
+
+    // What a safety filter does with the result: look up V at the measured
+    // relative state. V0 is the distance minus 5 m, so V is the closest approach
+    // that the evader can still guarantee, minus 5 m. The turn rate w of the
+    // evader enters dV/dt as w * (y p_x - x p_y - p_psi) with p the gradient of
+    // V, so the best evasion is a full turn in the direction of that factor.
+    const std::array<double, hjb::kMaxDim> state{12.0, 6.0, M_PI};   // ahead to the left, oncoming
+    const double V = hjb::valueAt(grid, r.final_data, state);
+    const std::array<double, hjb::kMaxDim> p = hjb::gradientAt(grid, r.final_data, state);
+    const double effect = state[1] * p[0] - state[0] * p[1] - p[2];
+    std::printf("oncoming pursuer at (12 m, 6 m): the evader can keep %.2f m away (V = %.2f) by turning %s\n",
+                V + 5.0, V, effect > 0.0 ? "left" : "right");
+
     hjb::writeNpy("air3d_V.npy", r.final_data.data(), {N, N, N});
     std::printf("wrote air3d_V.npy\n");
+}
+
+static const char* const kUsage =
+    "Usage: air3d_brt [N] [fp32|fp64]\n"
+    "  N          grid points per dimension, at least 2 (default 51)\n"
+    "  fp32|fp64  precision of the solve (default fp32)\n"
+    "Writes the value function to air3d_V.npy in the current directory.\n";
+
+int main(int argc, char** argv) {
+    try {
+        int N = 51;
+        bool fp64 = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            char* end = nullptr;
+            if (arg == "--help" || arg == "-h") {
+                std::fputs(kUsage, stdout);
+                return 0;
+            }
+            if (i == 1) {
+                const long n = std::strtol(argv[i], &end, 10);
+                if (arg.empty() || *end || n < 2 || n > 100000)
+                    throw std::invalid_argument("N must be a whole number from 2 to 100000, got '" + arg + "'");
+                N = static_cast<int>(n);
+            } else if (i == 2 && (arg == "fp32" || arg == "fp64")) {
+                fp64 = arg == "fp64";
+            } else {
+                throw std::invalid_argument("unexpected argument '" + arg + "'; see air3d_brt --help");
+            }
+        }
+        solve(N, fp64);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "air3d_brt: %s\n", e.what());
+        return 1;
+    }
     return 0;
 }
