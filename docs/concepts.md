@@ -212,7 +212,9 @@ host in every solve with obstacles:
 | 51^3 | 1.2 ms | 5.7 ms |
 | 101^3 | 9.3 ms | 53 ms |
 
-In a control loop with a fixed map, compute the distance once and pass it.
+These are times of the desktop CPU. On a Jetson AGX Thor the comparison takes about as
+long, but with the distance it is 2 ms on 200^2, 11 ms on 51^3 and 100 ms on 101^3. In a
+control loop with a fixed map, compute the distance once and pass it.
 
 The table counts the runs in which cells were reported as reached although they are
 too far away or sealed off, on a 201^2 grid. "Others" are eight more forms of the same

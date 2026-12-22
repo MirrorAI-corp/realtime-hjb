@@ -111,7 +111,16 @@ Median times on an RTX 4000 Ada, 0.1.2 against this version:
 | Holonomic 200^2 | | 64.4 to 41.1 ms |
 | Double integrator 200^2 | | 128 to 75.6 ms |
 
-The Jetson AGX Thor has not been measured again.
+On a Jetson AGX Thor in FP32, measured in the same way for both versions:
+
+| Problem | 0.1.2 to this version |
+|---|---|
+| Air3D 51^3 | 30.5 to 19.9 ms |
+| Air3D 101^3 | 359 to 231 ms |
+| Drifter 200^2, constant wind | 19.2 to 10.5 ms |
+| Drifter 200^2, varying wind | 37.4 to 25.1 ms |
+| Pursuit-evasion 31^4 | 55.6 to 50.5 ms |
+| Pursuit-evasion 51^4 | 618 to 516 ms |
 
 ## [0.1.2] - 2026-11-04
 

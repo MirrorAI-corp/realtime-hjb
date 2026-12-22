@@ -9,11 +9,10 @@ paper, [arXiv:2611.04096](https://arxiv.org/abs/2611.04096).
 
 The numbers come from two versions:
 
-- **RealtimeHJB on the desktop**: the development version after 0.1.2, measured on
-  2026-12-22 (driver 580.178.04, CUDA 13.2, 16 to 32 repeats).
-- **hj_reachability and torch.compile, everything on the Jetson, and the paper**:
-  measured for version 0.1.2. The paper therefore gives longer RealtimeHJB times
-  than the desktop tables here.
+- **RealtimeHJB**: the development version after 0.1.2, measured on 2026-12-22 on
+  the desktop (driver 580.178.04, CUDA 13.2, 16 to 32 repeats) and on the Jetson.
+- **hj_reachability and torch.compile, and the paper**: measured for version 0.1.2.
+  The paper therefore gives longer RealtimeHJB times than the tables here.
 
 Desktop: NVIDIA RTX 4000 Ada Generation (20 GB), CUDA 13.2.
 Embedded: NVIDIA Jetson AGX Thor developer kit, 120 W mode.
@@ -55,20 +54,26 @@ global Lax-Friedrichs; the number of steps is the same.
 FP64 is 15 to 29 times slower than FP32 on this GPU, which, like other
 workstation and consumer GPUs, runs FP64 at 1/64 of the FP32 rate.
 
-## Jetson AGX Thor (FP32), version 0.1.2
+## Jetson AGX Thor (FP32)
 
-| Problem | Grid | RealtimeHJB 0.1.2 | Rate | hj_reachability |
-|---|---|---|---|---|
-| Air3D | 41^3 | 15.1 ms | 66 Hz | 68.5 ms |
-| Air3D | 51^3 | 28.9 ms | 35 Hz | 110 ms |
-| Air3D | 101^3 | 355 ms | 2.8 Hz | 1848 ms |
-| Drifter, constant wind | 200^2 | 18.6 ms | 54 Hz | 167 ms |
-| Drifter, spatially varying wind | 200^2 | 37.1 ms | 27 Hz | 289 ms |
-| Pursuit-evasion 4D | 31^4 | 53.9 ms | 19 Hz | 392 ms |
+| Problem | Grid | RealtimeHJB | Rate | RealtimeHJB 0.1.2 | hj_reachability |
+|---|---|---|---|---|---|
+| Air3D | 41^3 | 10.6 ms | 95 Hz | 16.4 ms | 68.5 ms |
+| Air3D | 51^3 | 19.9 ms | 50 Hz | 30.5 ms | 110 ms |
+| Air3D | 101^3 | 231 ms | 4.3 Hz | 359 ms | 1848 ms |
+| Drifter, constant wind | 200^2 | 10.5 ms | 95 Hz | 19.2 ms | 167 ms |
+| Drifter, spatially varying wind | 200^2 | 25.1 ms | 40 Hz | 37.4 ms | 289 ms |
+| Pursuit-evasion 4D | 31^4 | 50.5 ms | 20 Hz | 55.6 ms | 392 ms |
+| Pursuit-evasion 4D | 51^4 | 516 ms | 1.9 Hz | 618 ms | not measured |
 
-The current version has not been measured on this board. The launch shapes and the
-launch method have changed since, so do not scale these times with the desktop
-ones.
+L4T R38.4, CUDA 13.0. Both versions ran `hjb_benchmark` alternately in seven rounds
+on the idle board; each number is the median of the seven medians. The clocks were
+not pinned with `jetson_clocks`. They were for hj_reachability and for the times of
+0.1.2 in the paper, which are up to 8 % shorter than the ones here.
+
+The board and the desktop reach the same cells: of 84 problems over all solvers, with
+the same input, none had a cell that only one of them reached. V differed by 2e-5 at
+most in FP32 and 4e-12 in FP64.
 
 ## Accuracy against hj_reachability
 
