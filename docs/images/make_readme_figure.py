@@ -7,6 +7,10 @@
     ./build/examples/wildfire/wildfire_voronoi wf
     python docs/images/make_readme_figure.py . wf docs/images
 
+The times in the titles are not measured here. They are medians on an RTX 4000
+Ada: the first two from docs/performance.md (FP32), the third printed by
+wildfire_voronoi (FP64, first order).
+
 Needs numpy and matplotlib.
 """
 import pathlib
@@ -58,7 +62,7 @@ def draw(theme):
     ax.text(-18.5, 17.2, "unsafe: a collision can\nbe forced within 2 s", fontsize=10.5, color=c["unsafe"], va="top")
     ax.set_xlabel("relative x (m)")
     ax.set_ylabel("relative y (m)")
-    ax.set_title("Avoid\nAir3D, intruder head-on: 9 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
+    ax.set_title("Avoid\nAir3D, intruder head-on: 6 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
 
     # 2. Reach: minimum time-to-reach with a wind blowing to the right.
     ax = axes[1]
@@ -78,7 +82,7 @@ def draw(theme):
     cb.ax.tick_params(labelsize=10, colors=c["muted"])
     ax.set_xlabel("x")
     ax.set_ylabel("y")
-    ax.set_title("Reach\ntime-to-reach in a wind field: 7 to 14 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
+    ax.set_title("Reach\ntime-to-reach in a uniform wind: 4 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
 
     # 3. Dispatch: which drone reaches each cell first in a gusty wind.
     ax = axes[2]
@@ -100,7 +104,7 @@ def draw(theme):
     ax.set_ylim(0, L)
     ax.set_xlabel("x (km)")
     ax.set_ylabel("y (km)")
-    ax.set_title("Dispatch\nfirst to arrive, 6 drones: 17 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
+    ax.set_title("Dispatch\nfirst to arrive, 6 drones: 12 ms", loc="left", fontsize=13.5, color=c["fg"], linespacing=1.45)
 
     fig.tight_layout(w_pad=2.2)
     out.mkdir(parents=True, exist_ok=True)

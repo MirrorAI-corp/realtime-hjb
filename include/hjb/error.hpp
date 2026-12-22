@@ -16,12 +16,17 @@ namespace hjb {
 /// (wrong sizes, non-finite numbers, options it does not support) and
 /// SolveError or CudaError for failures during the solve. All device memory is
 /// released before the exception leaves the solver, so the caller can retry.
+///
+/// A solve clears an error that is pending in the calling thread's
+/// cudaGetLastError(), so check your own CUDA launches before you call a
+/// solver.
 class SolveError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
-/// A CUDA runtime call or kernel launch failed.
+/// A CUDA runtime call or kernel launch failed: no GPU, no device memory left, or
+/// a library that was built for another GPU architecture (code 209).
 class CudaError : public SolveError {
 public:
     CudaError(const std::string& what, int code) : SolveError(what), code_(code) {}

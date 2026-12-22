@@ -14,7 +14,8 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$
  && cmake --install build \
  && install -D -t /opt/realtime-hjb/bin \
       build/examples/air3d_brt build/examples/time_to_reach_2d build/examples/pursuit_evasion_4d \
-      build/examples/wildfire/wildfire_voronoi build/examples/wildfire/fleet_sim build/tests/hjb_tests
+      build/examples/wildfire/wildfire_voronoi build/examples/wildfire/fleet_sim \
+      build/tests/hjb_tests build/tests/hjb_host_tests
 
 FROM nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
 COPY --from=build /opt/realtime-hjb /opt/realtime-hjb

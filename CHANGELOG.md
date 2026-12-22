@@ -3,6 +3,112 @@
 Versions follow [Semantic Versioning](https://semver.org/). Until 1.0 the API
 can change between minor versions.
 
+## [Unreleased]
+
+This version corrects results. Read "Results that change" before you update a
+program that relies on them, and recompile: the layout of `ArrayND` is different.
+
+### Results that change
+
+Counts are reached cells, 0.1.2 against this version, and the exact number where a
+closed form gives one.
+
+- **4D pursuit-evasion.** States with two equally good ways to the target, for
+  example between two capture sets or straight behind a wall, were never reported
+  as captured. The flux is now Godunov. The benchmark tube at 31^4 grows from 119625
+  to 120861 states, at 51^4 from 888465 to 900805. With `HJB_PE4D_GLOBAL_LF` the
+  flux is global Lax-Friedrichs, as before.
+- **4D `wall_mask`.** Masked states now block both agents. They used to be frozen at
+  their initial value, which gave the evader a place to hide and made a capture set
+  inside a wall a target. They no longer influence any free state.
+- **Drifter, first-order scheme (the default) with `b_max > 0`.** The dissipation
+  was larger than needed. At 101^2 with a_max = 1, b_max = 0.25 in wind, 6748 cells
+  become 7022 of 7458; with b_max = 0.8, 1144 become 1984 of 2088. WENO5 changes by
+  a few cells.
+- **Drifter labels.** In wind, 1.5 to 4.4 % of the cells got the wrong agent at
+  201^2, and a finer grid hardly helped. Now 0.1 to 0.3 % do with WENO5, and the
+  share halves when the resolution doubles. Labels also cross periodic axes and do
+  not cross obstacles.
+- **Steep V0 in FP32 with WENO5.** From |grad V| of about 9000 the front froze and
+  the solve returned V0 as its result. The drifter tube for V0 = +-1000 (inside,
+  outside) at 200^2 had 316 cells, as many as V0; now 29254. The Air3D tube for V0
+  times 1e4 had 7341 cells, now 11195.
+- **Obstacles given as tall masks.** During the solve an obstacle counts as no higher
+  than the largest |V0| outside it, so a mask of 1e6 does no more harm than one of
+  that height. Masks of any height still make WENO5 report cells as reached that are
+  not, as 0.1.2 did in FP64. (In FP32 its front froze beside masks of 1000 and more.)
+  Pass signed distances, as the name `obstacle_sdf` says; the docs now explain why.
+- **Obstacles that cover part of a target.** The obstacle now wins, also at time 0.
+  The order is max(obstacle_sdf, min(target_sdf, V)); it was min(target_sdf, max(V,
+  obstacle_sdf)). A target covered by an obstacle one cell larger let 7123 cells be
+  reached, now 0. Covered cells have a TTR of +infinity instead of 0.
+- **Periodic position of the double integrator.** It was treated as open. A target
+  at the seam of a ring reached 1454 cells, the same target elsewhere 1215; now
+  both reach 1215.
+- **Shapes on periodic axes.** `shapeSphere`, `shapeCylinder` and `shapeRectangle`
+  measure the short way round, so a set that crosses the seam keeps its other half.
+- **`final_time`** equals `tMax` exactly.
+
+The Air3D tube of the benchmark (11197 cells at 51^3) and the holonomic results do
+not change.
+
+### Changed
+
+- **Failures throw.** A solve that fails never returns a result. CUDA errors throw
+  `hjb::CudaError`, where 0.1.2 ended the process, or in four of the five solvers
+  returned V0 when the library had been built for another GPU. A value function
+  that overflows throws `hjb::SolveError`.
+- **Arguments are checked** before any GPU work, and unusable ones throw
+  `std::invalid_argument`: arrays of the wrong length (0.1.2 ignored a wrong
+  `obstacle_sdf`, `target_sdf`, `wall_mask`, `ego_speed_map` or `initial_labels`),
+  NaN and infinity, negative speeds, `factorCFL` outside (0, 1], labels that would
+  give a wrong partition, and `obstacle_sdf` or `target_sdf` for the 4D solver,
+  which never read them.
+- The heading axis of Air3D must be periodic and span 2 pi. Other axes gave a wrong
+  tube.
+- `SolveResult::ttr` is empty when `computeTTR` is false, for all solvers.
+- The 4D value clip is widened where it would cut into the range of V0.
+- `ArrayND` lives on the host only. The device methods that were declared but never
+  defined are gone, and its layout no longer depends on `HJB_USE_CUDA`.
+- `HJB_AIR3D_STEP_MODE` is gone. Air3D launches its kernels directly.
+- As a subproject, RealtimeHJB no longer sets the build type of the parent project,
+  and adds its install rules only with `HJB_INSTALL`. `Debug` builds are not
+  optimized any more.
+- The examples reject arguments they do not understand.
+
+### Added
+
+- `hjb/query.hpp`: `contains()`, `valueAt()` and `gradientAt()` read a result at a
+  continuous state.
+- `BoundaryType::ExtrapolateClamped`, for problems where parts of the domain must
+  stay unreached. `Extrapolate`, still the default, can report them as reached; see
+  "Grid and boundaries" in docs/concepts.md.
+- Solves can run from several host threads and next to other CUDA work. Each has its
+  own stream. In 0.1.2, Air3D ended the process when another thread used CUDA.
+- Periodic axes in the 4D solver.
+- `benchmarks/hjb_benchmark` (`HJB_BUILD_BENCHMARKS`), tests of every solver against
+  closed-form solutions, and host tests that CI runs without a GPU.
+- The docs state the limits of the method: accuracy of the default scheme, thin
+  obstacles, masks, boundaries and the domain margin of the 4D solver.
+
+### Performance
+
+Median times on an RTX 4000 Ada, 0.1.2 against this version:
+
+| Problem | FP32 | FP64 |
+|---|---|---|
+| Air3D 51^3 | 8.92 to 5.88 ms | 208 to 140 ms |
+| Air3D 101^3 | 103 to 71.2 ms | 3.10 to 2.04 s |
+| Drifter 200^2, constant wind | 6.74 to 3.77 ms | 140 to 57.4 ms |
+| Drifter 200^2, varying wind | 13.4 to 8.88 ms | 282 to 144 ms |
+| Drifter 200^2, labels, first order | 3.91 to 1.64 ms | |
+| Pursuit-evasion 31^4 | 16.2 to 14.5 ms | |
+| Pursuit-evasion 51^4 | 221 to 183 ms | 6.29 to 4.07 s |
+| Holonomic 200^2 | | 64.4 to 41.1 ms |
+| Double integrator 200^2 | | 128 to 75.6 ms |
+
+The Jetson AGX Thor has not been measured again.
+
 ## [0.1.2] - 2026-11-04
 
 - The paper is on arXiv: [arXiv:2611.04096](https://arxiv.org/abs/2611.04096).

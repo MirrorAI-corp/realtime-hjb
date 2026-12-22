@@ -16,8 +16,9 @@ Only collaborators can open pull requests. If you want to change the code,
 open an issue and describe the change; if it is accepted, a maintainer makes
 it or adds you as a collaborator for it. A pull request must:
 
-- build with `cmake --build build` and pass `ctest --test-dir build` on a GPU;
-- add a test for new behavior;
+- build with `cmake --build build` and pass `ctest --test-dir build` on a GPU
+  (CI has no GPU and runs only the host tests, `ctest --test-dir build -L host`);
+- add a test for new behavior, against a closed-form solution where there is one;
 - carry the SPDX license header on new files;
 - be signed off under the [Developer Certificate of Origin](https://developercertificate.org/)
   (`git commit -s`).
