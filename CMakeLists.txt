@@ -20,6 +20,7 @@ endif()
 
 option(HJB_BUILD_EXAMPLES "Build the example programs" ${HJB_TOP_LEVEL})
 option(HJB_BUILD_TESTS "Build the regression tests (ctest)" ${HJB_TOP_LEVEL})
+option(HJB_BUILD_BENCHMARKS "Build the timing program for docs/performance.md" OFF)
 option(HJB_INSTALL "Add RealtimeHJB to the install step" ${HJB_TOP_LEVEL})
 option(HJB_PE4D_GLOBAL_LF
        "4D pursuit-evasion: global Lax-Friedrichs instead of the Godunov flux" OFF)
@@ -84,6 +85,9 @@ if(HJB_BUILD_TESTS)
 endif()
 if(HJB_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+if(HJB_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()
 
 # ---- install / package --------------------------------------------------------
