@@ -104,7 +104,10 @@ __device__ __forceinline__ void fetch7(const T* __restrict__ V, int idxc, int N,
 /// the denominators and needs one division for both sides. In FP32 those
 /// products grow with the eighth power of the gradient and overflow from
 /// |grad V| of about 1e4, so there each weight is formed as a ratio to the
-/// smallest indicator, which cannot overflow or give 0/0.
+/// smallest indicator. Both forms are good to a few units of round-off up to
+/// |grad V| of 1e17. Beyond that the indicators or their products overflow: the
+/// FP32 weights lose accuracy over one decade, then both forms give NaN, which
+/// downloadValue() reports.
 template <typename T>
 __device__ __forceinline__ void weno5_pair(const T f[7], T half_inv_dx, T& dc, T& hj) {
     const T eps = T(1e-6), c13_3 = T(13.0 / 3.0);
@@ -173,13 +176,15 @@ __device__ __forceinline__ void weno5_axis(const T* __restrict__ V, int idxc, in
 ///
 /// Written with comparisons instead of fmin/fmax on purpose: those return the
 /// other argument for NaN, which would turn a failed cell into a plausible
-/// "not reached". Here NaN survives and downloadValue() reports it.
+/// "not reached". Here NaN survives and downloadValue() reports it. Infinity
+/// needs a test of its own, or the old value or a constraint would replace it.
 template <typename T>
 __device__ __forceinline__ T finish_step(
     int idx, T v, T v_old, double dt,
     const T* obstacle, const T* target, double* ttr,
     int restrict_update, double t_now)
 {
+    if (isinf(v)) return v;
     if (restrict_update && v_old < v) v = v_old;
     if (target && target[idx] < v) v = target[idx];
     if (obstacle && v < obstacle[idx]) v = obstacle[idx];

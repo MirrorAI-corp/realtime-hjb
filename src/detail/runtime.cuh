@@ -31,6 +31,9 @@ namespace gpu {
 
 inline void checkCuda(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return;
+    // The exception reports the error. Left in place, it would also turn up in
+    // the application's next cudaGetLastError().
+    cudaGetLastError();
     std::string msg = std::string("CUDA error in ") + what + ": " + cudaGetErrorString(err);
     if (err == cudaErrorNoKernelImageForDevice)
         msg += ". The library was built for another GPU architecture; see CMAKE_CUDA_ARCHITECTURES "
