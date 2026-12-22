@@ -536,6 +536,9 @@ HJB_TEST(validator_time_step) {
     CHECK(check.timeStep(o, 2.49e7) > 0, "just under 1e8 steps");
     CHECK(rejects([&] { check.timeStep(o, 2.51e7); }, "time steps"), "just over 1e8 steps");
     CHECK(rejects([&] { check.timeStep(o, kInf); }, "time steps"), "infinite wave speed");
+    hjb::SolveOptions now = o;
+    now.tMax = 0;
+    CHECK(check.timeStep(now, kInf) == 0, "tMax = 0 needs no step, however fast");
 }
 
 // ---- obstacle term -------------------------------------------------------------

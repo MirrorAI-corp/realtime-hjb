@@ -89,7 +89,7 @@ void Validator::field(const char* name, const double* data, std::size_t size, st
 }
 
 double Validator::timeStep(const SolveOptions& opts, double wavespeed) const {
-    if (wavespeed == 0) return opts.tMax;
+    if (wavespeed == 0 || (opts.tMax == 0 && wavespeed > 0)) return opts.tMax;   // no step needed
     const double dt = opts.factorCFL / wavespeed;
     if (!(dt > 0) || !(opts.tMax <= kMaxSteps * dt)) {   // also NaN
         std::ostringstream m;
