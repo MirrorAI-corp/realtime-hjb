@@ -4,11 +4,10 @@
 /// Voronoi capture-basin tessellation for a homogeneous fleet of aerial
 /// response agents in a 2D spatial wind field.
 ///
-/// Uses the label propagation of the drifter solver: one combined
-/// time-to-reach solve from all agents, with labels, gives the K-agent
-/// partition (which agent reaches each cell first). The program also runs
-/// the K separate solves and takes the argmin, and reports the time of both
-/// and how many cells get the same label.
+/// Uses the labels of the drifter solver: one combined time-to-reach solve
+/// from all agents gives the K-agent partition (which agent reaches each cell
+/// first). The program also runs the K separate solves and takes the argmin,
+/// and reports the time of both and how many cells get the same label.
 ///
 /// Usage: wildfire_voronoi [out_dir]   (default: ./wildfire_voronoi)
 /// Output (.npy arrays and text files in out_dir):
@@ -34,6 +33,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -46,11 +46,11 @@ struct Agent {
     double y;
 };
 
-/// Build a spatially-varying wind field. Two scenarios:
-///   "calm"  - background NW wind ~8 m/s, smooth
-///   "gusty" - background NE wind ~12 m/s with a counter-clockwise rotor
-///             centered just south of the domain (simulating a wildfire
-///             plume's convective updraft pulling surface wind inward).
+/// Build the wind field (m/s) of one of two scenarios:
+///   "calm"  - uniform, 7.8 m/s towards the north-east
+///   "gusty" - 9.5 m/s towards the east-south-east, plus a counter-clockwise
+///             rotor centered just south of the domain (a fire plume pulling
+///             surface wind inward)
 static void buildWindField(const hjb::Grid& g, const std::string& scenario,
                             hjb::ArrayND& flow_x, hjb::ArrayND& flow_y) {
     const int np = g.total_points;
@@ -60,11 +60,10 @@ static void buildWindField(const hjb::Grid& g, const std::string& scenario,
         double x = g.xs[0][i];
         double y = g.xs[1][i];
         if (scenario == "calm") {
-            flow_x[i] =  6.0;  // NE breeze
+            flow_x[i] =  6.0;
             flow_y[i] =  5.0;
         } else {
-            // Background SE wind + a counter-clockwise rotor centered at
-            // (cx, cy) some way south of the domain center.
+            // Rotor center (cx, cy): 2 km south of the domain edge.
             double cx = g.min[0] + 0.55 * Lx;
             double cy = g.min[1] - 0.10 * Ly;
             double rx = x - cx;
@@ -72,7 +71,7 @@ static void buildWindField(const hjb::Grid& g, const std::string& scenario,
             double r2 = rx * rx + ry * ry;
             double R0 = 0.25 * std::max(Lx, Ly);
             double envelope = std::exp(-r2 / (2.0 * R0 * R0));
-            double Omega = 22.0; // rotor circulation magnitude (m/s at R0)
+            double Omega = 22.0; // the rotor adds up to exp(-0.5) * Omega = 13 m/s, at R0
             double rotor_x = -ry / R0 * Omega * envelope;
             double rotor_y =  rx / R0 * Omega * envelope;
             flow_x[i] =  9.0 + rotor_x;
@@ -161,17 +160,16 @@ static Timing runScenario(const hjb::Grid& g, const std::string& scenario,
     hjb::ArrayND flow_x(g), flow_y(g);
     buildWindField(g, scenario, flow_x, flow_y);
 
-    // Solver consumes -wind to recover forward TTR semantics: the drifter
-    // Hamiltonian solves a Mitchell backward-reach problem, so to make the
-    // basin extend DOWNWIND of each agent we pass -wind. Matches the
-    // negation convention in fleet_sim.cpp.
+    // The solver computes the time from each cell to the initial set. With
+    // the negated wind it is the time from the agents to each cell, so the
+    // basins extend downwind, as in fleet_sim.cpp.
     hjb::ArrayND flow_x_solver(g), flow_y_solver(g);
     for (int i = 0; i < np; ++i) {
         flow_x_solver[i] = -flow_x[i];
         flow_y_solver[i] = -flow_y[i];
     }
 
-    // --- Combined solve with label propagation ---
+    // --- Combined solve with labels ---
     hjb::ArrayND phi_combined(g);
     std::vector<std::uint16_t> init_labels;
     buildCombinedInitial(g, agents, r_disc, phi_combined, init_labels);
@@ -286,7 +284,7 @@ int main(int argc, char** argv) {
         { 10000.0,  6000.0},  // south of center
     };
     const double r_disc   = 250.0;       // 250 m agent footprint
-    const double cruise   = 50.0;        // 50 m/s ground speed (180 km/h)
+    const double cruise   = 50.0;        // 50 m/s airspeed (180 km/h)
     const double tMax     = 600.0;       // 10 minutes (front fills 20 km @50 m/s)
 
     // Output directory: first argument, default ./wildfire_voronoi.
@@ -301,8 +299,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // GPU warm-up: amortize CUDA context init / kernel JIT cost out of
-    // the reported timings. Tiny grid, short horizon.
+    // GPU warm-up on a tiny grid: keeps the CUDA context creation out of the
+    // reported timings.
     {
         auto warm_grid = hjb::Grid::create(
             2, {0.0, 0.0}, {1000.0, 1000.0}, {32, 32},
