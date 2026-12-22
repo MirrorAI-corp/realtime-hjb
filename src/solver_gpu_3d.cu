@@ -147,7 +147,7 @@ SolveResult solveAir3D(const detail::Validator& check, const Grid& grid, const A
             shape.bricks, T(dt), opts.restrictUpdate ? 1 : 0, t);
     };
     int steps = 0;
-    integrate(s, opts.tMax, dt_max, "air3d_stage_kernel", [&](double t, double dt) {
+    const double t_end = integrate(s, opts.tMax, dt_max, "air3d_stage_kernel", [&](double t, double dt) {
         launch(air3d_stage_kernel<T, 1>, v, y1, t, dt);
         launch(air3d_stage_kernel<T, 2>, y1, y2, t, dt);
         launch(air3d_stage_kernel<T, 3>, y2, v, t, dt);
@@ -157,9 +157,7 @@ SolveResult solveAir3D(const detail::Validator& check, const Grid& grid, const A
     SolveResult r;
     s.downloadValue<T>(r.final_data.hostVec(), v, np);
     if (ttr) s.download<double>(r.ttr.hostVec(), ttr, np);
-    // integrate() covers the whole horizon or throws; its sum of steps can
-    // differ from tMax in the last digits.
-    r.final_time = opts.tMax;
+    r.final_time = t_end;
     if (opts.verbose)
         std::printf("  Air3D, %s: reached t = %g after %d steps\n", precision, r.final_time, steps);
     return r;

@@ -22,7 +22,7 @@ option(HJB_BUILD_EXAMPLES "Build the example programs" ${HJB_TOP_LEVEL})
 option(HJB_BUILD_TESTS "Build the regression tests (ctest)" ${HJB_TOP_LEVEL})
 option(HJB_INSTALL "Add RealtimeHJB to the install step" ${HJB_TOP_LEVEL})
 option(HJB_PE4D_GLOBAL_LF
-       "4D pursuit-evasion: global instead of gradient-local Lax-Friedrichs coefficients" OFF)
+       "4D pursuit-evasion: global Lax-Friedrichs instead of the Godunov flux" OFF)
 
 # GPU architecture. Default sm_89 (RTX 40-series / RTX Ada). Override with e.g.
 # -DCMAKE_CUDA_ARCHITECTURES=86-real (RTX 30), 90-real (H100), 110-real

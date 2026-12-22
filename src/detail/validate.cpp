@@ -85,9 +85,9 @@ void Validator::field(const char* name, const double* data, std::size_t size, st
 }
 
 double Validator::timeStep(const SolveOptions& opts, double wavespeed) const {
-    if (!(wavespeed > 0)) return opts.tMax;
+    if (wavespeed == 0) return opts.tMax;
     const double dt = opts.factorCFL / wavespeed;
-    if (!(opts.tMax <= kMaxSteps * dt)) {
+    if (!(dt > 0) || !(opts.tMax <= kMaxSteps * dt)) {   // also NaN
         std::ostringstream m;
         m << "tMax = " << opts.tMax << " needs more than " << kMaxSteps << " time steps of " << dt
           << "; check the units of tMax, the speeds and the grid";

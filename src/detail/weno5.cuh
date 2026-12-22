@@ -86,7 +86,7 @@ __device__ __forceinline__ void fetch7(const T* __restrict__ V, int idxc, int N,
 /// Fifth-order WENO derivatives at the centre of seven consecutive values,
 /// left-biased (dL) and right-biased (dR), evaluated together. Returns
 ///     dc = (dL + dR) / 2   and   hj = (dR - dL) / 2,
-/// the two combinations a Lax-Friedrichs scheme needs.
+/// the two combinations that the Lax-Friedrichs and Godunov fluxes need.
 ///
 /// This is the scheme of Jiang and Peng (2000) with epsilon = 1e-6, written in
 /// first and second differences of the divided differences D0..D5 so that both
@@ -101,13 +101,13 @@ __device__ __forceinline__ void fetch7(const T* __restrict__ V, int idxc, int N,
 /// which absorbs the factors 1/4 in b_k and 1/2 in dc and hj.
 ///
 /// The normalised weights are evaluated in two ways. FP64 multiplies through by
-/// the denominators and needs one division for both sides. In FP32 those
-/// products grow with the eighth power of the gradient and overflow from
-/// |grad V| of about 1e4, so there each weight is formed as a ratio to the
-/// smallest indicator. Both forms are good to a few units of round-off up to
-/// |grad V| of 1e17. Beyond that the indicators or their products overflow: the
-/// FP32 weights lose accuracy over one decade, then both forms give NaN, which
-/// downloadValue() reports.
+/// the denominators and needs one division for both sides, or two where their
+/// product would overflow. In FP32 those products grow with the eighth power of
+/// the gradient and overflow from |grad V| of about 1e4, so there each weight is
+/// formed as a ratio to the smallest indicator. The results are good to a few
+/// units of round-off up to |grad V| of about 1e17 in FP32 and 1e38 in FP64.
+/// Beyond that the indicators overflow: the FP32 weights lose accuracy over one
+/// decade, then both forms give NaN, which downloadValue() reports.
 template <typename T>
 __device__ __forceinline__ void weno5_pair(const T f[7], T half_inv_dx, T& dc, T& hj) {
     const T eps = T(1e-6), c13_3 = T(13.0 / 3.0);
@@ -137,9 +137,15 @@ __device__ __forceinline__ void weno5_pair(const T f[7], T half_inv_dx, T& dc, T
         l0 *= l0; l1 *= l1; l2 *= l2; r0 *= r0; r1 *= r1; r2 *= r2;
         T nl = l1 * (l2 * t0 + T(1.5) * l0 * t1), dl = l1 * (l2 + T(3) * l0) + T(6) * l0 * l2;
         T nr = r1 * (r2 * t2 + T(1.5) * r0 * t1), dr = r1 * (r2 + T(3) * r0) + T(6) * r0 * r2;
-        T rec = T(1) / (dl * dr);
-        ql = nl * dr * rec;
-        qr = nr * dl * rec;
+        const T den = dl * dr;
+        if (den < T(1e300)) {
+            const T rec = T(1) / den;
+            ql = nl * (dr * rec);
+            qr = nr * (dl * rec);
+        } else {
+            ql = nl / dl;
+            qr = nr / dr;
+        }
     }
     T L = D2 + (T(1.0 / 3.0) * (E2 - ql) + T(1.0 / 6.0) * E1);
     T R = D3 - (T(1.0 / 3.0) * (E2 - qr) + T(1.0 / 6.0) * E3);
@@ -156,17 +162,6 @@ __device__ __forceinline__ void weno5_axis_cj(const T* __restrict__ V, int idxc,
     T f[7];
     fetch7<T>(V, idxc, N, base, stride, bdry, f);
     weno5_pair<T>(f, T(0.5) * inv_dx, dc, hj);
-}
-
-/// The same as left- and right-biased derivatives, for upwind (Godunov) fluxes.
-template <typename T>
-__device__ __forceinline__ void weno5_axis(const T* __restrict__ V, int idxc, int N,
-                                           int base, int stride, int bdry,
-                                           T inv_dx, T& dL, T& dR) {
-    T dc, hj;
-    weno5_axis_cj<T>(V, idxc, N, base, stride, bdry, inv_dx, dc, hj);
-    dL = dc - hj;
-    dR = dc + hj;
 }
 
 /// End of a time step at one cell: the tube restriction, then the constraints

@@ -13,5 +13,8 @@ add_executable(hjb_tests main.cpp
 target_link_libraries(hjb_tests PRIVATE RealtimeHJB::hjb)
 find_package(Threads REQUIRED)
 target_link_libraries(hjb_tests PRIVATE Threads::Threads)
+if(HJB_PE4D_GLOBAL_LF)   # more dissipation, so wider accuracy limits in the 4D tests
+    target_compile_definitions(hjb_tests PRIVATE HJB_PE4D_GLOBAL_LF)
+endif()
 add_test(NAME solvers COMMAND hjb_tests)
 set_tests_properties(solvers PROPERTIES LABELS gpu)

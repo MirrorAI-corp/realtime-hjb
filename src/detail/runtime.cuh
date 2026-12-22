@@ -198,7 +198,8 @@ private:
 };
 
 /// Runs step(t, dt) from 0 to tMax with steps of at most dt_max, checking the
-/// kernel launches of every step. Returns the final time.
+/// kernel launches of every step. Returns tMax, not the sum of the steps, which
+/// can differ from it in the last digits.
 template <typename Step>
 double integrate(const Session& session, double tMax, double dt_max, const char* what, Step&& step) {
     double t = 0.0;
@@ -208,7 +209,7 @@ double integrate(const Session& session, double tMax, double dt_max, const char*
         session.launched(what);
         t += dt;
     }
-    return t;
+    return tMax;
 }
 
 } // namespace gpu
