@@ -6,7 +6,7 @@
 
 #include "harness.hpp"
 
-#include "../src/detail/obstacle_height.hpp"
+#include "../src/detail/obstacle_term.hpp"
 #include "../src/detail/validate.hpp"
 
 #include <algorithm>
@@ -492,6 +492,8 @@ HJB_TEST(validator_obstacle_and_target) {
         };
         const std::string at = std::string(name) + "[120] = ";
         CHECK(entry(0.5).accepted(), "%s: %g with one finite entry", name, unused);
+        if (obstacle) CHECK(with([](Problem& p) { p.opts.obstacle_sdf.assign(121, 0.05); }).rejected("obstacle_sdf is positive everywhere"),
+                            "%s: no free cell", name);
         CHECK(entry(unused).accepted(), "%s: %g everywhere", name, unused);
         CHECK(entry(-unused).rejected(at), "%s: %g", name, -unused);
         CHECK(entry(kNaN).rejected(at), "%s: NaN", name);
@@ -536,43 +538,329 @@ HJB_TEST(validator_time_step) {
     CHECK(rejects([&] { check.timeStep(o, kInf); }, "time steps"), "infinite wave speed");
 }
 
-// ---- height of obstacles --------------------------------------------------------
+// ---- obstacle term -------------------------------------------------------------
 
-// Obstacles count as no higher than the largest |V0| outside them.
-HJB_TEST(obstacle_height_is_the_largest_value_outside) {
-    using hjb::detail::ObstacleHeight;
-    const hjb::Grid g = square(41);
-    const hjb::ArrayND distance = hjb::shapeSphere(g, {0, 0}, 0.2);
+using hjb::detail::ObstacleTerm;
+
+// Against the distances to all cells, on random grids of 1 to 3 dimensions with
+// unequal spacing and periodic axes.
+HJB_TEST(signed_distance_matches_brute_force) {
+    double worst = 0.0;
+    int grids = 0;
+    for (int k = 0; k < 300; ++k) {
+        const int dim = 1 + k % 3, most = dim == 1 ? 40 : dim == 2 ? 14 : 7;
+        std::array<double, 4> lo{}, hi{};
+        std::array<int, 4> n{};
+        std::array<hjb::BoundaryType, 4> b{};
+        for (int d = 0; d < dim; ++d) {
+            hi[d] = uniform(0.5, 5);
+            n[d] = 2 + int(uniform(0, most - 1));
+            b[d] = uniform(0, 1) < 0.5 ? P : E;
+        }
+        const hjb::Grid g = hjb::Grid::create(dim, lo, hi, n, b);
+        std::vector<char> inside(g.total_points);
+        const double share = uniform(0.05, 0.95);
+        for (char& c : inside) c = uniform(0, 1) < share;
+        inside[0] = 1;
+        inside.back() = 0;
+        std::vector<int> free_cell;
+        const std::vector<double> got = hjb::detail::signedDistance(g, inside, &free_cell);
+        const double half = 0.5 * *std::min_element(g.dx.begin(), g.dx.begin() + dim);
+        auto distance = [&](int i, int j) {
+            double sum = 0.0;
+            for (int d = 0; d < dim; ++d) {
+                double x = std::fabs(g.xs[d][i] - g.xs[d][j]);
+                if (b[d] == P) x = std::min(x, hi[d] - lo[d] - x);
+                sum += x * x;
+            }
+            return std::sqrt(sum);
+        };
+        for (int i = 0; i < g.total_points; ++i) {
+            double nearest = kInf;
+            for (int j = 0; j < g.total_points; ++j) if (inside[i] != inside[j]) nearest = std::min(nearest, distance(i, j));
+            worst = std::max(worst, std::fabs(got[i] - (inside[i] ? nearest - half : half - nearest)));
+            const int k = free_cell[i];
+            if (inside[k] || std::fabs(distance(i, k) - (inside[i] ? nearest : 0.0)) > 1e-12) worst = kInf;
+        }
+        ++grids;
+    }
+    CHECK(worst < 1e-12, "largest difference %.1e on %d random grids", worst, grids);
+}
+
+// An obstacle term is used as it is if it is about as steep as V0, whatever else
+// it looks like, and converted otherwise.
+HJB_TEST(obstacle_terms_are_converted_by_steepness) {
+    const hjb::Grid g = square(101);
+    const hjb::ArrayND v0 = hjb::shapeSphere(g, {-0.6, -0.6}, 0.1);
+    const hjb::ArrayND disc = hjb::shapeSphere(g, {0.2, 0.1}, 0.3), slab = hjb::shapeRectangle(g, {-0.3, -2}, {-0.27, 2});
+    const auto converted = [&](auto&& value, double unit = 1.0) {
+        hjb::SolveOptions o;
+        for (int i = 0; i < g.total_points; ++i) o.obstacle_sdf.push_back(value(-std::min(disc[i], slab[i])));
+        hjb::ArrayND v = v0;
+        for (double& x : v.hostVec()) x *= unit;
+        return ObstacleTerm(g, v, o).converted();
+    };
+    const auto distance = [](double d) { return d; };
+    CHECK(!converted(distance), "signed distance");
+    CHECK(!converted([](double d) { return 3 * d; }) && !converted([](double d) { return 0.4 * d; }), "scaled by 3 and 0.4");
+    CHECK(!converted([](double d) { return std::min(std::max(d, -0.05), 0.05); }), "clipped at 2.5 cells");
+    CHECK(converted([](double d) { return d / 0.02; }), "distance in cells");
+    CHECK(converted([](double d) { return 1e-3 * d; }), "scaled by 1e-3");
+    CHECK(converted(distance, 1e3) && converted(distance, 1e-3), "V0 scaled by 1e3 and 1e-3");
+    CHECK(converted([](double d) { return std::tanh(d / 0.02); }), "a blurred mask");
+    CHECK(converted([](double d) { return d > 0 ? 1.0 : -1.0; }), "+-1");
+    CHECK(converted([](double d) { return d > 0 ? 1e-9 : -1e6; }), "1e-9 inside, -1e6 outside");
+    CHECK(converted([](double d) { return d > 0 ? 1e-9 : -1e-9; }), "+-1e-9");
+    CHECK(converted([](double d) { return d > 0 ? 1.0 : 0.0; }), "1 inside, 0 outside");
+    CHECK(converted([](double d) { return d > 0 ? d : -kInf; }), "a distance inside, -infinity outside");
+    CHECK(converted([](double d) { return d > 0.25 ? 1.0 : d; }) == false, "a jump away from the boundary does not matter");
+
+    // One mask among distances is enough, on any axis and across a seam.
+    for (bool seam : {false, true}) {
+        const hjb::Grid h = hjb::Grid::create(2, {-1, -1}, {1, 1}, {100, 100}, {seam ? P : E, E});
+        hjb::SolveOptions o;
+        o.obstacle_sdf = hjb::shapeRectangle(h, {-0.5, 0.2}, {0.5, 0.6}).hostVec();
+        for (double& x : o.obstacle_sdf) x = -x;
+        const hjb::ArrayND start = hjb::shapeSphere(h, {0, -0.6}, 0.1);
+        CHECK(!ObstacleTerm(h, start, o).converted(), "distance");
+        if (seam) for (int j = 40; j < 50; ++j) o.obstacle_sdf[h.flatIndex2D(99, j)] = 1.0;   // free on both sides
+        else o.obstacle_sdf[h.flatIndex2D(10, 10)] = 1.0;
+        CHECK(ObstacleTerm(h, start, o).converted(), "with a masked %s", seam ? "strip at the seam" : "cell");
+    }
+
     hjb::SolveOptions o;
-    CHECK(ObstacleHeight(distance.hostVec(), o).value() == kInf, "no obstacle");
+    CHECK(!ObstacleTerm(g, v0, o).converted() && ObstacleTerm(g, v0, o).values().empty() && ObstacleTerm(g, v0, o).height() == kInf, "no obstacle");
+    o.obstacle_sdf.assign(g.total_points, -1.0);
+    CHECK(!ObstacleTerm(g, v0, o).converted(), "obstacle nowhere");
+    for (int i = 0; i < g.total_points; ++i) if (i / 101 == 50) o.obstacle_sdf[i] = 1.0;
+    CHECK(ObstacleTerm(g, v0, o).converted(), "a wall one cell thick");
+    // Slats and gaps of one cell, as distances.
+    for (int i = 0; i < g.total_points; ++i) o.obstacle_sdf[i] = (i / 101 > 60 && i / 101 % 2 ? 0.5 : -0.5) * g.dx[0];
+    CHECK(!ObstacleTerm(g, v0, o).converted(), "slats one cell wide");
+}
 
-    o.obstacle_sdf.assign(g.total_points, -1e6);
+// The parts of the comparison one by one.
+HJB_TEST(obstacle_steepness_in_special_places) {
+    const hjb::Grid g = hjb::Grid::create(2, {-1, -1}, {1, 1}, {100, 100}, {P, E});
+    const double h = g.dx[0];
+    const hjb::ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.1);
+    hjb::SolveOptions o;
+    // A wall in the last column: as a distance towards column 98, a jump across the seam to column 0.
+    o.obstacle_sdf.assign(g.total_points, -h);
+    for (int j = 0; j < 100; ++j) {
+        o.obstacle_sdf[g.flatIndex2D(99, j)] = 0.5 * h;
+        o.obstacle_sdf[g.flatIndex2D(98, j)] = -0.5 * h;
+    }
+    CHECK(!ObstacleTerm(g, v0, o).converted(), "a distance at the seam");
+    for (int j = 0; j < 100; ++j) o.obstacle_sdf[g.flatIndex2D(0, j)] = -1.0;
+    CHECK(ObstacleTerm(g, v0, o).converted(), "a jump across the seam");
+
+    // V0 inside an obstacle says nothing about the front.
+    o.obstacle_sdf = hjb::shapeSphere(g, {0.6, 0.6}, 0.2).hostVec();
+    for (double& x : o.obstacle_sdf) x = -x;
+    hjb::ArrayND holes = v0;
+    holes[g.flatIndex2D(80, 80)] = -0.5;
+    CHECK(!ObstacleTerm(g, holes, o).converted(), "V0 < 0 at one cell deep inside an obstacle");
+
+    // Everything free is in the target: there is no front, but the distance needs a slope.
+    hjb::ArrayND full(g);
+    full.fill(-0.5);
+    for (double& x : o.obstacle_sdf) x = x > 0 ? 1e6 : -1e6;
+    const ObstacleTerm term(g, full, o);
+    CHECK(term.converted() && term.values()[g.flatIndex2D(80, 80)] > 0.1, "V0 < 0 everywhere: %.3f in the middle of the obstacle",
+          term.values()[g.flatIndex2D(80, 80)]);
+
+    // V0 = 1e6 with the target in target_sdf, which has no value inside the obstacle.
+    hjb::ArrayND high(g);
+    high.fill(1e6);
+    o.target_sdf = v0.hostVec();
+    for (int i = 0; i < g.total_points; ++i) if (o.obstacle_sdf[i] > 0) o.target_sdf[i] = kInf;
+    const ObstacleTerm filled(g, high, o);
     double largest = 0.0;
-    hjb::ArrayND v0 = distance;
-    forEachPoint(g, [&](int i, const double* x) {
-        if (x[0] > 0.5) { o.obstacle_sdf[i] = 1e6; v0[i] = 1e9; }   // V0 is higher still
-        else largest = std::max(largest, distance[i]);
-    });
-    const ObstacleHeight height(v0.hostVec(), o);
-    CHECK(height.value() == largest, "%.4f, the largest V0 outside is %.4f", height.value(), largest);
+    for (int i = 0; i < g.total_points; ++i) if (o.obstacle_sdf[i] > 0) largest = std::max(largest, filled.initialData()[i]);
+    CHECK(filled.converted() && largest < 2.0, "V0 = 1e6 inside the obstacle becomes %.2f at most", largest);
+}
 
-    // Only obstacle cells at the limit get their start value back.
-    std::vector<double> v = distance.hostVec();
-    const int inside = g.flatIndex2D(40, 20), low = g.flatIndex2D(40, 0), corner = g.flatIndex2D(0, 0);
+// Targets of other steepness, constant targets and a missing front must not make
+// the solver replace a correct distance.
+HJB_TEST(obstacle_distances_survive_odd_targets) {
+    const hjb::Grid g = square(101);
+    const hjb::ArrayND first = hjb::shapeSphere(g, {-0.6, -0.6}, 0.1), second = hjb::shapeSphere(g, {-0.5, 0.5}, 0.1);
+    const hjb::ArrayND disc = hjb::shapeSphere(g, {0.4, 0.1}, 0.3);
+    std::vector<double> distance = disc.hostVec();
+    for (double& x : distance) x = -x;
+    const auto with_mask = [&](const hjb::ArrayND& v0, hjb::SolveOptions o, const std::vector<double>& obstacle, double unit = 1.0) {
+        const auto converted = [&](std::vector<double> v) { o.obstacle_sdf = std::move(v); return ObstacleTerm(g, v0, o).converted(); };
+        std::vector<double> mask = obstacle, cells = obstacle;
+        for (double& x : mask) x = x > 0 ? unit : -unit;
+        for (double& x : cells) x /= g.dx[0];
+        return !converted(obstacle) && converted(mask) && converted(cells);
+    };
+    CHECK(with_mask(first, {}, distance), "one target");
+    hjb::SolveOptions o;
+    o.target_sdf.resize(g.total_points);
+    for (int i = 0; i < g.total_points; ++i) o.target_sdf[i] = second[i] <= 0 ? -1.0 : kInf;
+    CHECK(with_mask(first, o, distance), "a second one in target_sdf, -1 inside and +infinity outside");
+    hjb::ArrayND v0 = first;
+    for (int i = 0; i < g.total_points; ++i) v0[i] = std::min(first[i], 20 * second[i]);
+    CHECK(with_mask(v0, {}, distance), "a second one 20 times steeper");
+    for (int i = 0; i < g.total_points; ++i) v0[i] = first[i] <= 0 ? -1.0 : first[i];
+    CHECK(with_mask(v0, {}, distance), "-1 inside, a distance outside");
+
+    // The target fills a round room up to its wall, V0 is cut off just above zero.
+    std::vector<double> wall(g.total_points);
+    forEachPoint(g, [&](int i, const double* x) {
+        const double q = std::hypot(x[0], x[1]);
+        wall[i] = std::min(q - 0.4, 0.48 - q);
+        v0[i] = std::min(q - 0.4, 0.02);
+    });
+    CHECK(with_mask(v0, {}, wall), "a room filled by the target");
+    for (double unit : {1e-3, 1e3}) {
+        hjb::ArrayND v = v0;
+        std::vector<double> w = wall;
+        for (double& x : v.hostVec()) x *= unit;
+        for (double& x : w) x *= unit;
+        CHECK(with_mask(v, {}, w, unit), "the same in units of %g", 1 / unit);
+    }
+
+    // V0 is a mask too: its only slope is the step across the front.
+    hjb::SolveOptions both;
+    for (int i = 0; i < g.total_points; ++i) {
+        v0[i] = first[i] <= 0 ? -1.0 : 1.0;
+        both.obstacle_sdf.push_back(distance[i] > 0 ? 1.0 : -1.0);
+    }
+    const ObstacleTerm masks(g, v0, both);
+    const double middle = *std::max_element(masks.values().begin(), masks.values().end());
+    CHECK(masks.values()[g.flatIndex2D(70, 55)] > 0 && middle >= 1.0 && middle < 100, "masks for V0 and obstacle: height %.2f", middle);
+
+    // Air3D: a bar that turns with the heading is steep per radian, not per metre.
+    const hjb::Grid h = hjb::Grid::create(3, {-10, -10, 0}, {10, 10, 2 * M_PI}, {41, 41, 24}, {E, E, P});
+    hjb::SolveOptions turning;
+    turning.obstacle_sdf.resize(h.total_points);
+    hjb::ArrayND collision(h);
+    forEachPoint(h, [&](int i, const double* x) {
+        collision[i] = std::hypot(x[0] + 5, x[1] + 5) - 2;
+        turning.obstacle_sdf[i] = 1.0 - std::fabs(std::cos(x[2]) * x[1] - std::sin(x[2]) * x[0]);
+    });
+    CHECK(!ObstacleTerm(h, collision, turning).converted(), "a bar that turns with the heading");
+}
+
+// The distance is 1 to 2 times as steep as V0 at the front, in the units of V0,
+// and has the sign of the mask in every cell.
+HJB_TEST(obstacle_masks_become_distances) {
+    const hjb::Grid g = square(101);
+    for (double unit : {1.0, 1e4}) {
+        hjb::ArrayND v0 = hjb::shapeSphere(g, {-0.6, 0}, 0.1);
+        for (double& x : v0.hostVec()) x *= unit;
+        hjb::SolveOptions o;
+        o.obstacle_sdf.assign(g.total_points, -5.0);
+        forEachPoint(g, [&](int i, const double* x) { if (x[0] > 0.21) o.obstacle_sdf[i] = 5.0; });
+        const ObstacleTerm term(g, v0, o);
+        double worst = 0.0;
+        int flipped = 0;
+        const double slope = (term.values()[g.flatIndex2D(100, 50)] - term.values()[g.flatIndex2D(99, 50)]) / g.dx[0];
+        forEachPoint(g, [&](int i, const double* x) {
+            flipped += (term.values()[i] > 0) != (o.obstacle_sdf[i] > 0);
+            worst = std::max(worst, std::fabs(term.values()[i] / slope - (x[0] - 0.21)));
+        });
+        CHECK(term.converted() && flipped == 0 && worst < 0.002 && slope > unit && slope < 2.01 * unit,
+              "V0 in units of %g: slope %.3g, max difference %.4f from the distance to x = 0.21, %d signs changed", unit, slope, worst, flipped);
+    }
+}
+
+// V0 is used as it is unless it jumps at the obstacle, whatever the obstacle.
+HJB_TEST(obstacle_masks_in_v0_are_smoothed) {
+    const hjb::Grid g = square(101);
+    const hjb::ArrayND v0 = hjb::shapeSphere(g, {-0.6, 0}, 0.1);
+    hjb::SolveOptions o;
+    o.obstacle_sdf.assign(g.total_points, -1.0);
+    hjb::ArrayND raised = v0;
+    forEachPoint(g, [&](int i, const double* x) { if (x[0] > 0.21) { o.obstacle_sdf[i] = 1.0; raised[i] = 1e6; } });
+    const ObstacleTerm plain(g, v0, o), term(g, raised, o);
+    CHECK(plain.converted() && &plain.initialData() == &v0.hostVec(), "a distance stays");
+    double steepest = 0.0;
+    int changed = 0, lowered = 0;
+    forEachPoint(g, [&](int i, const double* x) {
+        changed += x[0] < 0.21 && term.initialData()[i] != v0[i];
+        lowered += term.initialData()[i] < v0[i];
+        if (i >= 101) steepest = std::max(steepest, std::fabs(term.initialData()[i] - term.initialData()[i - 101]) / g.dx[0]);
+    });
+    CHECK(changed == 0 && lowered == 0 && steepest < 4.01, "a mask in V0: %d free cells changed, %d below the distance, slope at most %.2f",
+          changed, lowered, steepest);
+    CHECK(term.height() == plain.height(), "the same cut");
+    forEachPoint(g, [&](int i, const double* x) { o.obstacle_sdf[i] = x[0] - 0.21; });
+    CHECK(!ObstacleTerm(g, v0, o).converted(), "a distance as the obstacle, V0 a distance");
+    const ObstacleTerm both(g, raised, o);
+    CHECK(both.converted() && both.initialData() == term.initialData(), "a distance as the obstacle, a mask in V0: the same smooth V0");
+
+    // The slope follows the largest V0, not the depth of the target.
+    hjb::ArrayND low(g);
+    low.fill(0.1);
+    forEachPoint(g, [&](int i, const double* x) { o.obstacle_sdf[i] = x[0] > 0.21 ? 1.0 : -1.0; });
+    o.target_sdf.resize(g.total_points);
+    for (int i = 0; i < g.total_points; ++i) o.target_sdf[i] = v0[i] <= 0 ? -1.0 : 1.0;
+    const ObstacleTerm flat(g, low, o);
+    const double rise = flat.values()[g.flatIndex2D(62, 50)] - flat.values()[g.flatIndex2D(61, 50)];
+    CHECK(flat.converted() && rise < 0.6 * 0.1, "V0 = 0.1, target -1 deep: the obstacle rises by %.4f per cell", rise);
+}
+
+// restore() gives V in terms of the caller's obstacle_sdf.
+HJB_TEST(obstacle_term_restores_the_result) {
+    const hjb::Grid g = square(41);
+    const hjb::ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.4);
+    hjb::SolveOptions o;
+    o.obstacle_sdf.assign(g.total_points, -0.2);
+    forEachPoint(g, [&](int i, const double* x) { if (x[0] > 0.3) o.obstacle_sdf[i] = 7.0; });
+    const int inside = g.flatIndex2D(40, 20), centre = g.flatIndex2D(20, 20), beside = g.flatIndex2D(25, 20), corner = g.flatIndex2D(0, 0);
+    for (bool tube : {true, false}) {
+        o.restrictUpdate = tube;
+        const ObstacleTerm term(g, v0, o);
+        std::vector<double> v(g.total_points, -0.5);
+        v[inside] = 0.1;              // the obstacle is 7 there
+        v[beside] = -0.01;            // V0 = -0.15: the distance to the obstacle lifted it
+        v[corner] = 0.5;
+        term.restore<double>(v);
+        CHECK(v[inside] == 7.0 && v[corner] == 0.5, "restrictUpdate %d: %g inside the obstacle, %g far away stays", int(tube), v[inside], v[corner]);
+        CHECK(v[centre] == -0.2, "V is at least obstacle_sdf: %g", v[centre]);
+        CHECK(std::fabs(v[beside] - (tube ? v0[beside] : -0.01)) < 1e-15, "beside the obstacle %g, V0 is %g", v[beside], v0[beside]);
+    }
+
+    // target_sdf bounds V too, whatever the distance to the obstacle made of it.
+    o.restrictUpdate = false;
+    o.target_sdf.assign(g.total_points, -0.05);
+    std::vector<double> t(g.total_points, -0.01);
+    ObstacleTerm(g, v0, o).restore<double>(t);
+    CHECK(t[beside] == -0.05 && t[inside] == 7.0, "V is at most target_sdf outside the obstacle: %g, inside it is %g", t[beside], t[inside]);
+    o.target_sdf.clear();
+
+    // At time 0 the result is V0 with its constraints, also where V0 is above the mask.
+    o.tMax = 0.0;
+    hjb::ArrayND high = v0;
+    high[inside] = 9.0;
+    const ObstacleTerm zero(g, high, o);
+    std::vector<double> w(g.total_points, 0.123);
+    zero.restore<double>(w);
+    int wrong = 0;
+    for (int i = 0; i < g.total_points; ++i) wrong += w[i] != std::max(high[i], o.obstacle_sdf[i]);
+    CHECK(zero.converted() && wrong == 0 && w[inside] == 9.0, "tMax = 0: %d cells differ from V0 with the obstacle", wrong);
+    o.tMax = 1.0;
+
+    // A signed distance is not converted, but cut at the largest |V0| outside. The
+    // factor 3 makes it higher than that.
+    o.restrictUpdate = true;
+    double largest = 0.0;
+    forEachPoint(g, [&](int i, const double* x) {
+        o.obstacle_sdf[i] = 3 * (x[0] - 0.31);
+        if (x[0] < 0.31) largest = std::max(largest, std::fabs(std::max(v0[i], o.obstacle_sdf[i])));
+    });
+    const ObstacleTerm steep(g, v0, o);
+    CHECK(!steep.converted() && steep.height() == largest, "steep distance: cut at %.4f, the largest V0 outside is %.4f", steep.height(), largest);
+    std::vector<double> v = v0.hostVec();
+    const int low = g.flatIndex2D(40, 0);
     v[inside] = largest * (1 - 1e-9);
     v[low] = 0.5 * largest;
     v[corner] = 2 * largest;
-    height.restore<double>(v);
-    CHECK(v[inside] == 1e9 && v[low] == 0.5 * largest && v[corner] == 2 * largest, "restored to %g; %g and %g stay",
+    steep.restore<double>(v);
+    CHECK(v[inside] == o.obstacle_sdf[inside] && v[low] == 0.5 * largest && v[corner] == 2 * largest, "restored to %g; %g and %g stay",
           v[inside], v[low], v[corner]);
-    v[inside] = 2e9;
-    height.restore<double>(v);
-    CHECK(v[inside] == 2e9, "a value above its start stays");
-
-    // target_sdf takes part in V at time 0, and values below zero count too.
-    o.target_sdf.assign(g.total_points, -7.0);
-    CHECK(ObstacleHeight(v0.hostVec(), o).value() == 7.0, "V = -7 outside the obstacle");
-    o.target_sdf.clear();
-    o.obstacle_sdf.assign(g.total_points, 1.0);
-    CHECK(ObstacleHeight(v0.hostVec(), o).value() == kInf, "obstacle everywhere");
 }

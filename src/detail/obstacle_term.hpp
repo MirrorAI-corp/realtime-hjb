@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Mirror AI, Corp.
+
+#pragma once
+
+/// The obstacle term that a solve uses in place of SolveOptions::obstacle_sdf.
+///
+/// Only the sign of an obstacle decides what is reached, but the scheme needs one
+/// about as steep as V0 at the front. Beside a much steeper one, such as a mask of
+/// +1 inside and -1 outside, a cost map or a distance in another unit, WENO5
+/// undershoots, V becomes negative in free cells, and those act as targets. A much
+/// flatter one lets the front through thin walls. Such an obstacle is replaced by
+/// the signed distance to the boundary between its cells and the free ones, 1 to 2
+/// times as steep as V0. V0 may jump at the obstacle too, so inside it is kept from
+/// rising faster than twice that distance above its value at the nearest free cell.
+///
+/// Others are used as they are, with their V0.
+///
+/// Obstacles are also cut at the largest |V0| outside them. The Hamiltonians are
+/// homogeneous in grad V, so cutting all data at a height h > 0 cuts the solution
+/// at h and changes nothing below, and V does not exceed that value outside. It
+/// keeps the numbers near a steep obstacle small.
+
+#include "hjb/core/array_nd.hpp"
+#include "hjb/core/grid.hpp"
+#include "hjb/options.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <vector>
+
+namespace hjb {
+namespace detail {
+
+class ObstacleTerm {
+public:
+    /// Arguments that Validator::problem() has accepted. Keeps references.
+    ObstacleTerm(const Grid& grid, const ArrayND& initial_data, const SolveOptions& opts);
+
+    /// The values to solve with; empty if there is no obstacle.
+    const std::vector<double>& values() const { return distance_.empty() ? obstacle_ : distance_; }
+
+    /// The V0 to solve with.
+    const std::vector<double>& initialData() const { return smoothed_v0_.empty() ? v0_ : smoothed_v0_; }
+
+    /// True if values() is a signed distance computed from the sign of obstacle_sdf.
+    bool converted() const { return !distance_.empty(); }
+
+    /// Height to cut the data at, or infinity if there is nothing to cut.
+    double height() const { return height_; }
+
+    /// Puts the result back in terms of the caller's data. V becomes at least
+    /// obstacle_sdf and, outside obstacles, at most target_sdf. A cell inside an
+    /// obstacle whose V still sits at the cut, up to round-off, gets its value at
+    /// time 0, and where V cannot have grown it is no higher than at time 0.
+    template <typename T>
+    void restore(std::vector<double>& v) const {
+        if (obstacle_.empty()) return;
+        const double cut = height_ * (1.0 - 1e-6);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            const double start = double(T(startValue(i)));
+            if (obstacle_[i] > 0.0 && v[i] >= cut) v[i] = std::max(v[i], start);
+            if (!converted()) continue;
+            if (!target_.empty()) v[i] = std::min(v[i], double(T(target_[i])));
+            v[i] = at_start_ ? start : std::max(v[i], double(T(obstacle_[i])));
+            if (never_grows_) v[i] = std::min(v[i], start);
+        }
+    }
+
+private:
+    /// V0 with the target term, and V at time 0, which has the obstacle term too.
+    double initialValue(std::size_t i) const { return target_.empty() ? v0_[i] : std::min(v0_[i], target_[i]); }
+    double startValue(std::size_t i) const { return std::max(initialValue(i), obstacle_[i]); }
+
+    /// Changes per unit of length between neighbours.
+    struct Slopes {
+        double v0 = 0.0;                 ///< of V0 just outside the target, a low quantile
+        double obstacle = 0.0;           ///< of obstacle_sdf where it crosses zero, the largest
+        double v0_into_obstacle = 0.0;   ///< of V0 from a free cell up into an obstacle, the largest
+    };
+    Slopes slopes(const Grid& grid) const;
+    void convert(const Grid& grid, double slope);
+
+    const std::vector<double>&v0_, &obstacle_, &target_;
+    std::vector<double> distance_, smoothed_v0_;
+    double height_ = kInfinity;
+    bool at_start_, never_grows_;
+};
+
+/// Distance of every cell with inside[i] != 0 to the nearest cell with 0, and of
+/// every other cell to the nearest with inside[i] != 0, less half the smallest
+/// spacing; positive inside. Halfway between two cells of different kind it is 0.
+/// Periodic axes wrap. Needs cells of both kinds. `nearest_free`, if given, receives
+/// the nearest cell with 0 for every cell.
+std::vector<double> signedDistance(const Grid& grid, const std::vector<char>& inside, std::vector<int>* nearest_free = nullptr);
+
+} // namespace detail
+} // namespace hjb

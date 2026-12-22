@@ -3,6 +3,7 @@
 
 #include "detail/validate.hpp"
 
+#include <algorithm>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -47,6 +48,9 @@ void Validator::problem(int dim, const ArrayND& initial_data, const SolveOptions
     // obstacle here", +inf "no target here".
     constraint("obstacle_sdf", opts.obstacle_sdf, -1.0);
     constraint("target_sdf", opts.target_sdf, +1.0);
+    const std::vector<double>& obstacle = opts.obstacle_sdf;
+    if (!obstacle.empty() && *std::min_element(obstacle.begin(), obstacle.end()) > 0.0)
+        fail("obstacle_sdf is positive everywhere, so there is no free cell; it must be negative outside obstacles");
 }
 
 void Validator::constraint(const char* name, const std::vector<double>& data, double unused_sign) const {

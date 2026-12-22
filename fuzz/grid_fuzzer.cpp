@@ -166,7 +166,7 @@ void checkValidator(FuzzedDataProvider& in, hjb::Grid g, const hjb::ArrayND& fie
     opts.factorCFL = in.ConsumeBool() ? 0.75 : anyDouble(in);
     for (std::vector<double>* v : {&opts.obstacle_sdf, &opts.target_sdf}) {
         if (in.ConsumeBool()) continue;
-        v->assign(in.ConsumeBool() ? points : in.ConsumeIntegralInRange<std::size_t>(0, 2 * points), 1.0);
+        v->assign(in.ConsumeBool() ? points : in.ConsumeIntegralInRange<std::size_t>(0, 2 * points), in.ConsumeBool() ? 1.0 : -1.0);
         if (!v->empty()) (*v)[in.ConsumeIntegralInRange<std::size_t>(0, v->size() - 1)] = anyDouble(in);
     }
 
@@ -190,6 +190,8 @@ void checkValidator(FuzzedDataProvider& in, hjb::Grid g, const hjb::ArrayND& fie
     for (double v : v0.hostVec()) valid = valid && std::fabs(v) <= limit;
     for (double v : opts.obstacle_sdf) valid = valid && v <= limit;     // -infinity: no obstacle here
     for (double v : opts.target_sdf) valid = valid && v >= -limit;      // +infinity: no target here
+    valid = valid && (opts.obstacle_sdf.empty() ||   // a free cell somewhere
+                      *std::min_element(opts.obstacle_sdf.begin(), opts.obstacle_sdf.end()) <= 0);
     for (const std::vector<double>* v : {&opts.obstacle_sdf, &opts.target_sdf})
         valid = valid && (v->empty() || (constraints_supported && v->size() == points));
 

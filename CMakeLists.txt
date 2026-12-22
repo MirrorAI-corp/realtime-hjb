@@ -45,6 +45,7 @@ add_library(hjb STATIC
     src/core/query.cpp
     src/io/npy_writer.cpp
     src/level_set/shapes.cpp
+    src/detail/obstacle_term.cpp
     src/detail/validate.cpp
     src/solver_gpu.cu
     src/solver_gpu_3d.cu

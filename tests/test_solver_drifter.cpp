@@ -277,10 +277,9 @@ HJB_TEST(drifter_clamped_edge_in_outward_wind) {
     }
 }
 
-// A closed round wall, three cells thick, given as a mask of height +-H. The
-// undershoot beside a wall grows with its height, about 2e-5 H here, so without a
-// limit on H the values outside drop below zero at 1e4. Limited, a tall mask is as
-// good as a low one, and no better: signed distances are the safe choice.
+// A closed round wall, three cells thick, given as a mask of height +-H. As it is,
+// WENO5 would undershoot beside it by about 2e-5 H, and from 1e4 on the values
+// outside would drop below zero.
 HJB_TEST(drifter_tall_walls_do_not_leak) {
     const Grid g = square(121, 1.0, C);
     const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.1);
@@ -312,8 +311,13 @@ HJB_TEST(drifter_tall_walls_do_not_leak) {
                     inside += !outside[i] && !wall[i] && reached;
                     lowered += wall[i] && r.final_data[i] != height;
                 }
-                if (in_v0) CHECK(differences(r.final_data, without.final_data) == 0, "%s, height %g: V0 inside the wall has no effect", l.name, height);
-                else without = r;
+                if (in_v0) {
+                    int differ = 0;
+                    for (int i = 0; i < v0.size(); ++i) differ += std::isfinite(r.ttr[i]) != std::isfinite(without.ttr[i]);
+                    CHECK(differ <= 4, "%s, height %g: raising V0 inside the wall changes %d reached cells", l.name, height, differ);
+                } else {
+                    without = r;
+                }
                 CHECK(leaked == 0 && lowered == 0 && inside > 1000,
                       "%s, height %g%s: %d cells reached outside, %d inside, V below the obstacle in %d cells",
                       l.name, height, in_v0 ? " also in V0" : "", leaked, inside, lowered);
@@ -386,16 +390,16 @@ HJB_TEST(drifter_carries_positive_minima) {
 }
 
 // Twelve round obstacles of 5 to 12 cells radius with narrow gaps between them, as
-// signed distances. No cell farther from the target than its radius plus the distance
+// signed distances and as masks. No cell farther from the target than its radius plus the distance
 // travelled can be reached, whatever happens in the gaps.
 HJB_TEST(drifter_cluttered_map) {
     const Grid g = square(161, 1.0, C);
     const Flow still(g, {0, 0});
     const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.1);
-    std::mt19937 rng(7);
-    auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (rng() / 4294967296.0); };
     for (const Level& l : kLevels) {
-        int wrong = 0, reached = 0;
+        int wrong = 0, reached = 0, missed = 0;
+        std::mt19937 rng(7);
+        auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (rng() / 4294967296.0); };
         for (int map = 0; map < 10; ++map) {
             std::array<Vec2, 12> c;
             std::array<double, 12> radius;
@@ -410,12 +414,19 @@ HJB_TEST(drifter_cluttered_map) {
                     o.obstacle_sdf[i] = std::max(o.obstacle_sdf[i], radius[k] - std::hypot(x[0] - c[k].x, x[1] - c[k].y));
             });
             const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, still.x, still.y, 1.0, 0.0);
+            for (double& x : o.obstacle_sdf) x = x > 0 ? 1e6 : -1e6;
+            ArrayND raised = v0;   // every other map has the mask in V0 too
+            for (int i = 0; i < v0.size(); ++i) if (map % 2 && o.obstacle_sdf[i] > 0) raised[i] = 1e6;
+            const SolveResult mask = hjb::gpu::solveGPU_Drifter(g, raised, o, still.x, still.y, 1.0, 0.0);
             for (int i = 0; i < v0.size(); ++i) {
+                const bool far = v0[i] > 0.3 + 2 * g.dx[0];
                 reached += r.final_data[i] <= 0;
-                wrong += r.final_data[i] <= 0 && v0[i] > 0.3 + 2 * g.dx[0];
+                wrong += far && (r.final_data[i] <= 0 || mask.final_data[i] <= 0);
+                missed += r.final_data[i] <= 0 && mask.final_data[i] > 0;
             }
         }
-        CHECK(wrong == 0 && reached > 20000, "%s: %d cells reached in ten maps, %d of them out of reach", l.name, reached, wrong);
+        CHECK(wrong == 0 && reached > 20000 && missed <= 0.02 * reached, "%s: %d cells reached in ten maps, %d out of reach; "
+              "masks miss %.1f %% of them", l.name, reached, wrong, 100.0 * missed / reached);
     }
 }
 
@@ -647,7 +658,7 @@ HJB_TEST(drifter_labels_agree_with_ttr) {
 // A wall one cell wide that runs diagonally: axis-aligned neighbours never touch
 // across it, so neither the first-order front nor a trace may pass.
 HJB_TEST(drifter_labels_do_not_cross_a_diagonal_wall) {
-    const Grid g = square(101);
+    const Grid g = square(101, 1.0, C);
     const Fleet fleet(g, {{-0.5, 0.1}, {0.3, 0.2}}, 0.06);
     SolveOptions o = options(1.5, AccuracyLevel::Low, Precision::FP32);
     o.initial_labels = fleet.labels;

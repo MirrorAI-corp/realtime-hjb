@@ -15,7 +15,7 @@
 #include "hjb/solver_gpu_drifter.hpp"
 #include "detail/runtime.cuh"
 #include "detail/validate.hpp"
-#include "detail/obstacle_height.hpp"
+#include "detail/obstacle_term.hpp"
 #include "detail/weno5.cuh"
 
 #include <cuda_runtime.h>
@@ -344,7 +344,8 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
     const bool labelled = !opts.initial_labels.empty();
 
     Session s;
-    T* v = s.upload<T>(initial_data.data(), np);
+    const detail::ObstacleTerm term(grid, initial_data, opts);
+    T* v = s.upload<T>(term.initialData().data(), np);
     T* y1 = s.alloc<T>(np);
     Drifter<T> d;
     d.Nx = Nx;
@@ -356,13 +357,12 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
     d.c = T(c);
     d.flow_x = s.upload<T>(flow_x.data(), np);
     d.flow_y = s.upload<T>(flow_y.data(), np);
-    T* obstacle = s.uploadOptional<T>(opts.obstacle_sdf);
+    T* obstacle = s.uploadOptional<T>(term.values());
     d.obstacle = obstacle;
     d.target = s.uploadOptional<T>(opts.target_sdf);
     d.ttr = (opts.computeTTR || labelled) ? s.alloc<double>(np) : nullptr;
     d.restrict_update = opts.restrictUpdate ? 1 : 0;
-    const detail::ObstacleHeight height(initial_data.hostVec(), opts);
-    s.initState<T>(v, d.ttr, obstacle, d.target, np, height.value());
+    s.initState<T>(v, d.ttr, obstacle, d.target, np, term.height());
 
     const Launch2D shape = sizeof(T) == sizeof(float) ? tiles(Nx, Ny) : rows(Nx, Ny);
     auto launch = [&](auto kernel, const T* src, const T* vold, T* out, double t, double dt) {
@@ -395,7 +395,7 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
         s.launched("trace_labels_kernel");
     }
     s.downloadValue<T>(r.final_data.hostVec(), v, np);
-    height.restore<T>(r.final_data.hostVec());
+    term.restore<T>(r.final_data.hostVec());
     if (opts.computeTTR) s.download<double>(r.ttr.hostVec(), d.ttr, np);
     if (labelled) {
         r.labels.resize(np);

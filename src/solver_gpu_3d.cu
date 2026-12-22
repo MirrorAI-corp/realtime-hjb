@@ -13,7 +13,7 @@
 #include "hjb/solver_gpu_3d.hpp"
 #include "detail/runtime.cuh"
 #include "detail/validate.hpp"
-#include "detail/obstacle_height.hpp"
+#include "detail/obstacle_term.hpp"
 #include "detail/weno5.cuh"
 
 #include <cuda_runtime.h>
@@ -128,16 +128,16 @@ SolveResult solveAir3D(const detail::Validator& check, const Grid& grid, const A
                     precision, N0, N1, N2, np, dt_max);
 
     Session s;
-    T* v = s.upload<T>(initial_data.data(), np);
+    const detail::ObstacleTerm term(grid, initial_data, opts);
+    T* v = s.upload<T>(term.initialData().data(), np);
     T* y1 = s.alloc<T>(np);
     T* y2 = s.alloc<T>(np);
     const T* f0_table = s.uploadRaw<T>(f0.data(), N2);
     const T* f1_table = s.uploadRaw<T>(f1.data(), N2);
-    T* obstacle = s.uploadOptional<T>(opts.obstacle_sdf);
+    T* obstacle = s.uploadOptional<T>(term.values());
     const T* target = s.uploadOptional<T>(opts.target_sdf);
     double* ttr = opts.computeTTR ? s.alloc<double>(np) : nullptr;
-    const detail::ObstacleHeight height(initial_data.hostVec(), opts);
-    s.initState<T>(v, ttr, obstacle, target, np, height.value());
+    s.initState<T>(v, ttr, obstacle, target, np, term.height());
 
     const LaunchShape shape(sizeof(T) == sizeof(float), N0, N1, N2);
     auto launch = [&](auto kernel, const T* src, T* out, double t, double dt) {
@@ -158,7 +158,7 @@ SolveResult solveAir3D(const detail::Validator& check, const Grid& grid, const A
 
     SolveResult r;
     s.downloadValue<T>(r.final_data.hostVec(), v, np);
-    height.restore<T>(r.final_data.hostVec());
+    term.restore<T>(r.final_data.hostVec());
     if (ttr) s.download<double>(r.ttr.hostVec(), ttr, np);
     r.final_time = t_end;
     if (opts.verbose)

@@ -261,8 +261,8 @@ HJB_TEST(air3d_steep_initial_data_in_fp32) {
     }
 }
 
-// Walls five cells thick with doorways two cells wide, as signed distances. In
-// relative coordinates and without turning, positions change at up to v_a + v_b = 10.
+// Walls five cells thick with doorways two cells wide, as a signed distance and as
+// a mask. In relative coordinates and without turning, positions change at up to v_a + v_b = 10.
 HJB_TEST(air3d_narrow_doorways_are_no_targets) {
     const Grid g = Grid::create(3, {-12, -12, 0}, {12, 12, 2 * M_PI}, {121, 121, 8}, {C, C, P});
     const double h = g.dx[0], w = 2.5 * h, all = hjb::kInfinity;
@@ -274,14 +274,16 @@ HJB_TEST(air3d_narrow_doorways_are_no_targets) {
         const ArrayND level = hjb::shapeRectangle(g, {ends[k], -w, -all}, {ends[k + 1], w, all});
         for (int i = 0; i < g.total_points; ++i) wall[i] = std::max({wall[i], -upright[i], -level[i]});
     }
-    for (Precision p : kBoth) {
+    std::vector<double> mask = wall;
+    for (double& x : mask) x = x > 0 ? 1e6 : -1e6;
+    for (Precision p : kBoth) for (bool as_mask : {false, true}) {
         SolveOptions o = air3dOptions(0.3, p);
-        o.obstacle_sdf = wall;
+        o.obstacle_sdf = as_mask ? mask : wall;
         const SolveResult r = solveGPU_Air3D(g, v0, o, 5.0, 5.0, 0.0);
         int wrong = 0;
         for (int i = 0; i < g.total_points; ++i) wrong += r.final_data[i] <= 0 && v0[i] > 10 * 0.3 + 2 * h;
-        CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s: %d cells reached, %d of them out of reach",
-              name(p), cellsInside(r.final_data), wrong);
+        CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s, %s: %d cells reached, %d of them out of reach",
+              name(p), as_mask ? "mask" : "distance", cellsInside(r.final_data), wrong);
     }
 }
 

@@ -232,34 +232,86 @@ HJB_TEST(holonomic_on_narrow_grids) {
     }
 }
 
-// Walls five cells thick with doorways two and three cells wide, as signed
-// distances. Within T nothing beyond r + T can be reached. (Given as masks, the
-// same walls make WENO5 undershoot in the gaps and create false targets.)
+/// The same obstacle as a mask.
+static std::vector<double> asMask(std::vector<double> v, double inside, double outside) {
+    for (double& x : v) x = x > 0 ? inside : outside;
+    return v;
+}
+
+static std::vector<double> scaled(std::vector<double> v, double factor) {
+    for (double& x : v) x *= factor;
+    return v;
+}
+
+// Walls five cells thick with doorways two and three cells wide, in all the forms
+// in which obstacles are likely to be given. Within T nothing beyond r + T can be reached.
 HJB_TEST(narrow_doorways_are_no_targets) {
     const Grid g = square(201, 1.0, C);
     const ArrayND v0 = hjb::shapeSphere(g, {-0.6, -0.6}, 0.1);
     const double T = 0.3, h = g.dx[0];
     for (int width : {2, 3}) {
-        SolveOptions o = options(T);
-        o.obstacle_sdf.assign(g.total_points, -kInf);
+        std::vector<double> wall(g.total_points, -kInf);
         // Doors at the cells 50, 51 (, 52) and 150, 151 (, 152) of each wall.
         const double ends[] = {-2, -0.5 - h / 2, -0.5 + (width - 0.5) * h, 0.5 - h / 2, 0.5 + (width - 0.5) * h, 2};
         for (int k = 0; k < 6; k += 2) {
-            for (bool upright : {true, false}) {
-                const double w = 2.5 * h, lo = ends[k], hi = ends[k + 1];
-                const ArrayND piece = upright ? hjb::shapeRectangle(g, {-w, lo}, {w, hi}) : hjb::shapeRectangle(g, {lo, -w}, {hi, w});
-                for (int i = 0; i < piece.size(); ++i) o.obstacle_sdf[i] = std::max(o.obstacle_sdf[i], -piece[i]);
+            const double w = 2.5 * h, lo = ends[k], hi = ends[k + 1];
+            const ArrayND upright = hjb::shapeRectangle(g, {-w, lo}, {w, hi}), level = hjb::shapeRectangle(g, {lo, -w}, {hi, w});
+            for (std::size_t i = 0; i < wall.size(); ++i) wall[i] = std::max({wall[i], -upright[int(i)], -level[int(i)]});
+        }
+        std::vector<double> blurred = wall;
+        for (double& x : blurred) x = std::tanh(x / h);
+        struct { const char* name; std::vector<double> sdf; bool in_v0; } forms[] = {
+            {"distance", wall, false}, {"mask +-1", asMask(wall, 1, -1), false}, {"mask +-1e6", asMask(wall, 1e6, -1e6), false},
+            {"mask 1, -inf", asMask(wall, 1, -kInf), false}, {"mask +-1e6 also in V0", asMask(wall, 1e6, -1e6), true},
+            {"distance in cells", scaled(wall, 1 / h), false}, {"distance x 0.001", scaled(wall, 1e-3), false}, {"blurred mask", blurred, false},
+            {"distance, V0 raised inside", wall, true}};
+        for (const auto& form : forms) {
+            SolveOptions o = options(T);
+            o.obstacle_sdf = form.sdf;
+            ArrayND start = v0;
+            if (form.in_v0) for (int i = 0; i < v0.size(); ++i) if (form.sdf[i] > 0) start[i] = 1e6;
+            for (int solver = 0; solver < 4; ++solver) {
+                o.accuracy = solver < 3 ? kLevels[solver].a : AccuracyLevel::VeryHigh;
+                const SolveResult r = solver < 3 ? solveGPU_HolonomicL2(g, start, o, 1.0) : solveGPU_DoubleIntegrator2D(g, start, o, 1.0);
+                // The double integrator moves at up to |(x2, u)| <= sqrt(2) here.
+                const double reach = solver < 3 ? T : std::sqrt(2.0) * T;
+                int wrong = 0, below = 0;
+                for (int i = 0; i < v0.size(); ++i) {
+                    wrong += r.final_data[i] <= 0 && v0[i] > reach + 2 * h;
+                    below += r.final_data[i] < form.sdf[i];
+                }
+                CHECK(wrong == 0 && below == 0 && cellsInside(r.final_data) > cellsInside(v0),
+                      "%s, doors of %d cells, %s: %d cells reached, %d out of reach, V below obstacle_sdf in %d",
+                      solver < 3 ? kLevels[solver].name : "double integrator", width, form.name, cellsInside(r.final_data), wrong, below);
             }
         }
-        for (int solver = 0; solver < 4; ++solver) {
-            o.accuracy = solver < 3 ? kLevels[solver].a : AccuracyLevel::VeryHigh;
-            const SolveResult r = solver < 3 ? solveGPU_HolonomicL2(g, v0, o, 1.0) : solveGPU_DoubleIntegrator2D(g, v0, o, 1.0);
-            // The double integrator moves at up to |(x2, u)| <= sqrt(2) here.
-            const double reach = solver < 3 ? T : std::sqrt(2.0) * T;
-            int wrong = 0;
-            for (int i = 0; i < v0.size(); ++i) wrong += r.final_data[i] <= 0 && v0[i] > reach + 2 * h;
-            CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s, doors of %d cells: %d cells reached, %d out of reach",
-                  solver < 3 ? kLevels[solver].name : "double integrator", width, cellsInside(r.final_data), wrong);
+    }
+}
+
+// Along a corridor between masks the front must not outrun the vehicle, also
+// where the corridor runs at an angle to the grid.
+HJB_TEST(corridors_between_masks_keep_the_speed) {
+    const Grid g = square(201, 1.0, C);
+    const double T = 0.8;
+    for (int width : {2, 3, 4}) {
+        for (double degrees : {0.0, 27.0}) {
+            const double c = std::cos(degrees * M_PI / 180), s = std::sin(degrees * M_PI / 180);
+            const ArrayND v0 = hjb::shapeSphere(g, {-0.85 * c, -0.85 * s}, 0.08);
+            SolveOptions o = options(T);
+            o.obstacle_sdf.resize(g.total_points);
+            forEachPoint(g, [&](int i, const double* x) {
+                const double along = c * x[0] + s * x[1], across = c * x[1] - s * x[0];
+                o.obstacle_sdf[i] = along > -0.7 && std::fabs(across) > 0.5 * width * g.dx[0] ? 1e6 : -1e6;
+            });
+            const SolveResult r = solveGPU_HolonomicL2(g, v0, o, 1.0);
+            int early = 0;
+            double farthest = 0.0;
+            for (int i = 0; i < v0.size(); ++i) {
+                early += r.ttr[i] < v0[i] - 2 * g.dx[0];
+                if (std::isfinite(r.ttr[i])) farthest = std::max(farthest, v0[i]);
+            }
+            CHECK(early == 0 && farthest > 0.3, "%d cells wide at %.0f degrees: %d cells reached too early, the front gets %.2f far in %.1f",
+                  width, degrees, early, farthest, T);
         }
     }
 }

@@ -46,7 +46,7 @@ inline int blocksFor(int n, int block) { return n / block + (n % block != 0); }
 
 /// Applies the value constraints to V0 and initialises the time-to-reach from
 /// the result, so that V, TTR and labels agree from the first step on. V0 and the
-/// obstacle are cut at `height`, see detail::ObstacleHeight.
+/// obstacle are cut at `height`, see detail::ObstacleTerm.
 template <typename T>
 __global__ void init_state_kernel(T* v, double* ttr, T* obstacle, const T* target, T height, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
