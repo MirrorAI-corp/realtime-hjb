@@ -36,15 +36,13 @@ closed form gives one.
 - **Obstacles given as masks, cost maps or distances in other units.** Beside an
   obstacle much steeper than V0, such as +1 inside and -1 outside, WENO5 reported cells
   as reached that are too far away or sealed off: in 63 of 150 test problems with masks
-  of 1e6 (in FP32, 0.1.2 instead froze its front beside masks of 1000 and more). The
-  solvers now use only the sign of such an `obstacle_sdf` and solve with the signed
-  distance to the same cells, which gave none in those problems. An `obstacle_sdf`
-  between a quarter and 6 times as steep as V0 is used as before. Solves with obstacles
-  take longer for it: 0.7 ms on a 200^2 grid and 9 ms on 101^3, or 1.1 and 53 ms if the
-  distance has to be computed.
+  of 1e6 (in FP32, 0.1.2 instead froze its front beside masks of 1000 and more). Masks
+  now have a type of their own and are converted to a distance, which gave none in
+  those problems; see `SolveOptions::obstacles` below. A distance about as steep as V0
+  is used as before.
 - **Obstacles that cover part of a target.** The obstacle now wins, also at time 0.
-  The order is max(obstacle_sdf, min(target_sdf, V)); it was min(target_sdf, max(V,
-  obstacle_sdf)). A target covered by an obstacle one cell larger let 7123 cells be
+  The order is max(obstacles, min(target_sdf, V)); it was min(target_sdf, max(V,
+  obstacles)). A target covered by an obstacle one cell larger let 7123 cells be
   reached, now 0. Covered cells have a TTR of +infinity instead of 0.
 - **Periodic position of the double integrator.** It was treated as open. A target
   at the seam of a ring reached 1454 cells, the same target elsewhere 1215; now
@@ -58,6 +56,19 @@ not change.
 
 ### Changed
 
+- **`SolveOptions::obstacles` replaces `obstacle_sdf`** and takes one of two types, so
+  that a mask and a distance cannot be mixed up. Code that sets `obstacle_sdf` no longer
+  compiles:
+
+  ```cpp
+  opts.obstacle_sdf = values;                                          // 0.1.2
+  opts.obstacles = hjb::ObstacleDistance(values);                      // values are a distance
+  opts.obstacles = hjb::obstacleDistance(grid, hjb::ObstacleMask(blocked));   // from a mask
+  ```
+
+  `obstacleDistance` takes 1 ms on a 200^2 grid and 50 ms on 101^3. Call it once per
+  map and keep the result. An `ObstacleMask` can be assigned too; every solve then
+  converts it again, and the first one prints a message.
 - **Failures throw.** A solve that fails never returns a result. CUDA errors throw
   `hjb::CudaError`, where 0.1.2 ended the process, or in four of the five solvers
   returned V0 when the library had been built for another GPU. A value function
@@ -67,7 +78,7 @@ not change.
   `obstacle_sdf`, `target_sdf`, `wall_mask`, `ego_speed_map` or `initial_labels`),
   NaN and infinity, an obstacle that covers the whole grid, negative speeds,
   `factorCFL` outside (0, 1], labels that would give a wrong partition, and
-  `obstacle_sdf` or `target_sdf` for the 4D solver, which never read them.
+  obstacles or `target_sdf` for the 4D solver, which never read them.
 - The heading axis of Air3D must be periodic and span 2 pi. Other axes gave a wrong
   tube.
 - `SolveResult::ttr` is empty when `computeTTR` is false, for all solvers.

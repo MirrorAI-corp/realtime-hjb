@@ -29,7 +29,7 @@ HJB_TEST(solves_without_a_usable_gpu_throw) {
         for (bool plain : {false, true}) {
             if (plain) {   // nothing to do before the first time step
                 p.options.computeTTR = false;
-                p.options.obstacle_sdf.clear();
+                p.options.obstacles = {};
                 p.options.target_sdf.clear();
                 p.options.initial_labels.clear();
                 if (p.grid.dim == 4) p.fields.assign(2, hjb::ArrayND());   // no walls, no speed map

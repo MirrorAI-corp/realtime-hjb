@@ -248,10 +248,11 @@ HJB_TEST(runtime_overflow_during_the_solve_throws) {
         const double scale = p.singlePrecision() ? 1e30 : 1e200;
         int starts = 0, threw = 0;
         // One term at a time: both together would keep V0 between them.
-        for (std::vector<double> hjb::SolveOptions::*dropped : {&hjb::SolveOptions::target_sdf, &hjb::SolveOptions::obstacle_sdf}) {
+        for (bool drop_target : {true, false}) {
             Problem huge = p;
             for (double& v : huge.v0.hostVec()) v *= scale;
-            (huge.options.*dropped).clear();
+            if (drop_target) huge.options.target_sdf.clear();
+            else huge.options.obstacles = {};
             huge.options.tMax = 0;
             starts += same(huge.solve().final_data.hostVec(), constrainedV0(huge));
             for (double tMax : {1e-3 * p.options.tMax, p.options.tMax}) {
@@ -274,7 +275,7 @@ HJB_TEST(runtime_overflow_during_the_solve_throws) {
 HJB_TEST(runtime_overflow_without_a_target_throws) {
     for (const Problem& p : problems()) {
         Problem huge = p;
-        huge.options.obstacle_sdf.clear();
+        huge.options.obstacles = {};
         huge.options.target_sdf.clear();
         huge.options.initial_labels.clear();
         const double scale = p.singlePrecision() ? 1e30 : 1e200;
@@ -318,7 +319,19 @@ HJB_TEST(runtime_rejects_bad_input_before_any_cuda_call) {
                 bad([&](Problem& q) { array(q).resize(m, 0.0); });
         };
         badArray([](Problem& q) -> std::vector<double>& { return q.v0.hostVec(); });
-        badArray([](Problem& q) -> std::vector<double>& { return q.options.obstacle_sdf; });
+        const std::vector<double> obstacle = obstacleValues(p.options);
+        if (const std::size_t size = obstacle.size()) {
+            for (std::size_t i : {std::size_t(0), size / 2, size - 1}) {
+                std::vector<double> v = obstacle;
+                v[i] = kNaN;
+                bad([&](Problem& q) { q.options.obstacles = hjb::ObstacleDistance(v); });
+            }
+            for (std::size_t m : {std::size_t(1), size - 1, size + 1, 2 * size}) {
+                bad([&](Problem& q) { q.options.obstacles = hjb::ObstacleDistance(std::vector<double>(m, 0.0)); });
+                bad([&](Problem& q) { q.options.obstacles = hjb::ObstacleMask(std::vector<bool>(m)); });
+            }
+            bad([&](Problem& q) { q.options.obstacles = hjb::ObstacleMask(std::vector<bool>(size, true)); });
+        }
         badArray([](Problem& q) -> std::vector<double>& { return q.options.target_sdf; });
         for (std::size_t f = 0; f < p.fields.size(); ++f)
             badArray([f](Problem& q) -> std::vector<double>& { return q.fields[f].hostVec(); });
@@ -338,7 +351,7 @@ HJB_TEST(runtime_rejects_bad_input_before_any_cuda_call) {
         bad([&](Problem& q) {
             q.grid = hjb::Grid::create(other, {-1, -1, 0}, {1, 1, 2 * M_PI}, {8, 8, 8}, {E, E, P});
             q.v0 = ArrayND(q.grid);
-            q.options.obstacle_sdf.clear();
+            q.options.obstacles = {};
             q.options.target_sdf.clear();
         });
         CHECK(accepted == 0 && unnamed == 0 && cudaCalls() == before,
@@ -351,7 +364,7 @@ HJB_TEST(runtime_does_not_modify_its_inputs) {
     for (const Problem& p : problems()) {
         const Problem copy = p;
         p.solve();
-        bool equal = same(p.v0.hostVec(), copy.v0.hostVec()) && same(p.options.obstacle_sdf, copy.options.obstacle_sdf) &&
+        bool equal = same(p.v0.hostVec(), copy.v0.hostVec()) && same(obstacleValues(p.options), obstacleValues(copy.options)) &&
                      same(p.options.target_sdf, copy.options.target_sdf) && same(p.options.initial_labels, copy.options.initial_labels) &&
                      same(p.speeds, copy.speeds);
         for (std::size_t f = 0; f < p.fields.size(); ++f) equal = equal && same(p.fields[f].hostVec(), copy.fields[f].hostVec());

@@ -9,6 +9,7 @@
 #include "harness.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 using namespace test;
@@ -232,7 +233,7 @@ HJB_TEST(holonomic_on_narrow_grids) {
     }
 }
 
-/// The same obstacle as a mask.
+/// The same obstacle as two values.
 static std::vector<double> asMask(std::vector<double> v, double inside, double outside) {
     for (double& x : v) x = x > 0 ? inside : outside;
     return v;
@@ -244,7 +245,7 @@ static std::vector<double> scaled(std::vector<double> v, double factor) {
 }
 
 // Walls five cells thick with doorways two and three cells wide, in all the forms
-// in which obstacles are likely to be given. Within T nothing beyond r + T can be reached.
+// in which obstacles are likely to be given, right or wrong. Within T nothing beyond r + T can be reached.
 HJB_TEST(narrow_doorways_are_no_targets) {
     const Grid g = square(201, 1.0, C);
     const ArrayND v0 = hjb::shapeSphere(g, {-0.6, -0.6}, 0.1);
@@ -260,14 +261,20 @@ HJB_TEST(narrow_doorways_are_no_targets) {
         }
         std::vector<double> blurred = wall;
         for (double& x : blurred) x = std::tanh(x / h);
+        const hjb::ObstacleDistance computed = hjb::obstacleDistance(g, maskOf(wall));
         struct { const char* name; std::vector<double> sdf; bool in_v0; } forms[] = {
-            {"distance", wall, false}, {"mask +-1", asMask(wall, 1, -1), false}, {"mask +-1e6", asMask(wall, 1e6, -1e6), false},
+            {"distance", wall, false}, {"distance, V0 raised inside", wall, true},
+            {"ObstacleMask", computed.values(), false}, {"ObstacleMask, V0 raised inside", computed.values(), true},
+            {"obstacleDistance()", computed.values(), false}, {"obstacleDistance(), V0 raised inside", computed.values(), true},
+            // Not distances, but given as such.
+            {"mask +-1", asMask(wall, 1, -1), false}, {"mask +-1e6", asMask(wall, 1e6, -1e6), false},
             {"mask 1, -inf", asMask(wall, 1, -kInf), false}, {"mask +-1e6 also in V0", asMask(wall, 1e6, -1e6), true},
-            {"distance in cells", scaled(wall, 1 / h), false}, {"distance x 0.001", scaled(wall, 1e-3), false}, {"blurred mask", blurred, false},
-            {"distance, V0 raised inside", wall, true}};
+            {"distance in cells", scaled(wall, 1 / h), false}, {"distance x 0.001", scaled(wall, 1e-3), false}, {"blurred mask", blurred, false}};
         for (const auto& form : forms) {
             SolveOptions o = options(T);
-            o.obstacle_sdf = form.sdf;
+            if (std::strstr(form.name, "ObstacleMask")) o.obstacles = maskOf(wall);
+            else if (std::strstr(form.name, "obstacleDistance")) o.obstacles = computed;
+            else o.obstacles = hjb::ObstacleDistance(form.sdf);
             ArrayND start = v0;
             if (form.in_v0) for (int i = 0; i < v0.size(); ++i) if (form.sdf[i] > 0) start[i] = 1e6;
             for (int solver = 0; solver < 4; ++solver) {
@@ -281,7 +288,7 @@ HJB_TEST(narrow_doorways_are_no_targets) {
                     below += r.final_data[i] < form.sdf[i];
                 }
                 CHECK(wrong == 0 && below == 0 && cellsInside(r.final_data) > cellsInside(v0),
-                      "%s, doors of %d cells, %s: %d cells reached, %d out of reach, V below obstacle_sdf in %d",
+                      "%s, doors of %d cells, %s: %d cells reached, %d out of reach, V below the distance in %d",
                       solver < 3 ? kLevels[solver].name : "double integrator", width, form.name, cellsInside(r.final_data), wrong, below);
             }
         }
@@ -298,11 +305,12 @@ HJB_TEST(corridors_between_masks_keep_the_speed) {
             const double c = std::cos(degrees * M_PI / 180), s = std::sin(degrees * M_PI / 180);
             const ArrayND v0 = hjb::shapeSphere(g, {-0.85 * c, -0.85 * s}, 0.08);
             SolveOptions o = options(T);
-            o.obstacle_sdf.resize(g.total_points);
+            std::vector<bool> blocked(g.total_points);
             forEachPoint(g, [&](int i, const double* x) {
                 const double along = c * x[0] + s * x[1], across = c * x[1] - s * x[0];
-                o.obstacle_sdf[i] = along > -0.7 && std::fabs(across) > 0.5 * width * g.dx[0] ? 1e6 : -1e6;
+                blocked[i] = along > -0.7 && std::fabs(across) > 0.5 * width * g.dx[0];
             });
+            o.obstacles = hjb::ObstacleMask(blocked);
             const SolveResult r = solveGPU_HolonomicL2(g, v0, o, 1.0);
             int early = 0;
             double farthest = 0.0;
@@ -551,18 +559,18 @@ HJB_TEST(holonomic_detour_around_a_wall) {
     const double half = 0.06, top = 0.3, cx = -0.5, cy = -0.5, r0 = 0.1;
     const ArrayND v0 = hjb::shapeSphere(g, {cx, cy}, r0);
     SolveOptions o = options(2.6);
-    // Negated signed distance to the wall: positive inside.
-    o.obstacle_sdf = sample(g, [&](const double* x) {
+    const std::vector<double> wall = sample(g, [&](const double* x) {   // positive inside
         const double dx = std::fabs(x[0]) - half, dy = x[1] - top;
         return -(dx > 0 && dy > 0 ? std::hypot(dx, dy) : std::max(dx, dy));
     }).hostVec();
+    o.obstacles = hjb::ObstacleDistance(wall);
     const double behind = 2 * half + std::hypot(-half - cx, top - cy) - r0;   // from the right corner on
     const double tol[] = {0.4, 0.15, 0.09};
     for (int k = 0; k < 3; ++k) {
         o.accuracy = kLevels[k].a;
         const SolveResult r = solveGPU_HolonomicL2(g, v0, o, 1.0);
         int in_wall = 0;
-        for (int i = 0; i < v0.size(); ++i) in_wall += o.obstacle_sdf[i] > 0 && (r.final_data[i] <= 0 || std::isfinite(r.ttr[i]));
+        for (int i = 0; i < v0.size(); ++i) in_wall += wall[i] > 0 && (r.final_data[i] <= 0 || std::isfinite(r.ttr[i]));
         const double e = maxTtrError(g, r, 0, 2.4, [&](const double* x) {
             return x[0] > half + 0.05 && x[1] < top ? std::hypot(x[0] - half, x[1] - top) + behind : -1; });
         CHECK(in_wall == 0, "%s: %d cells reached inside the wall", kLevels[k].name, in_wall);
@@ -580,8 +588,7 @@ HJB_TEST(covered_target_is_never_reached) {
     for (double q : {0.11, 0.115, 0.12, 0.125, 0.13, 0.2}) {
         for (bool with_target : {false, true}) {
             SolveOptions o = options(1.0);
-            o.obstacle_sdf = hjb::shapeSphere(g, {0, 0}, q).hostVec();
-            for (double& d : o.obstacle_sdf) d = -d;
+            o.obstacles = hjb::ObstacleDistance(negated(hjb::shapeSphere(g, {0, 0}, q).hostVec()));
             if (with_target) o.target_sdf = v0.hostVec();
             auto count = [&](const SolveResult& r) {
                 for (int i = 0; i < v0.size(); ++i) reached += r.final_data[i] <= 0 || std::isfinite(r.ttr[i]);
@@ -599,8 +606,7 @@ HJB_TEST(obstacle_wins_over_target) {
     const Grid g = square(101);
     const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.2), wall = hjb::shapeSphere(g, {0.2, 0}, 0.2);
     SolveOptions o = options(0.5);
-    o.obstacle_sdf = wall.hostVec();
-    for (double& d : o.obstacle_sdf) d = -d;
+    o.obstacles = hjb::ObstacleDistance(negated(wall.hostVec()));
     for (bool with_target : {false, true}) {
         if (with_target) o.target_sdf = v0.hostVec();
         const SolveResult r[] = {solveGPU_HolonomicL2(g, v0, o, 1.0), solveGPU_DoubleIntegrator2D(g, v0, o, 1.0)};
@@ -632,10 +638,16 @@ HJB_TEST(target_term_adds_a_target) {
     CHECK(late == 0, "%d cells of the second target without TTR 0", late);
 
     o.target_sdf.assign(g.total_points, kInf);
-    o.obstacle_sdf.assign(g.total_points, -kInf);
-    const SolveResult unused = solveGPU_HolonomicL2(g, v0, o, 1.0);
-    CHECK(maxDifference(unused.final_data, plain.final_data) == 0 && maxDifference(unused.ttr, plain.ttr) == 0,
-          "infinite entries change nothing");
+    const hjb::ObstacleMask nothing(std::vector<bool>(g.total_points));
+    for (int form = 0; form < 4; ++form) {
+        if (form == 0) o.obstacles = hjb::ObstacleDistance(std::vector<double>(g.total_points, -kInf));
+        else if (form == 1) o.obstacles = nothing;
+        else if (form == 2) o.obstacles = hjb::obstacleDistance(g, nothing);
+        else o.obstacles = hjb::ObstacleMask();
+        const SolveResult unused = solveGPU_HolonomicL2(g, v0, o, 1.0);
+        CHECK(maxDifference(unused.final_data, plain.final_data) == 0 && maxDifference(unused.ttr, plain.ttr) == 0,
+              "infinite entries and obstacles without a blocked point change nothing (%d)", form);
+    }
 }
 
 // ---- options ---------------------------------------------------------------------
@@ -758,17 +770,20 @@ HJB_TEST(solvers_2d_reject_unusable_arguments) {
 
         for (std::size_t n : {std::size_t(1), std::size_t(440), std::size_t(442)}) {
             SolveOptions o = ok;
-            o.obstacle_sdf.assign(n, -1.0);
-            bad("an obstacle of the wrong length", "obstacle_sdf has ", g, v0, o);
+            o.obstacles = hjb::ObstacleDistance(std::vector<double>(n, -1.0));
+            bad("a distance of the wrong length", "obstacles has ", g, v0, o);
+            o.obstacles = hjb::ObstacleMask(std::vector<bool>(n));
+            bad("a mask of the wrong length", "obstacles has ", g, v0, o);
             o = ok;
             o.target_sdf.assign(n, 1.0);
             bad("a target of the wrong length", "target_sdf has ", g, v0, o);
         }
         for (double x : {kNaN, kInf}) {
             SolveOptions o = ok;
-            o.obstacle_sdf.assign(441, -1.0);
-            o.obstacle_sdf[440] = x;
-            bad("NaN or +inf in the obstacle", "obstacle_sdf[440] = ", g, v0, o);
+            std::vector<double> wall(441, -1.0);
+            wall[440] = x;
+            o.obstacles = hjb::ObstacleDistance(wall);
+            bad("NaN or +inf in the distance", "obstacles[440] = ", g, v0, o);
             o = ok;
             o.target_sdf.assign(441, 1.0);
             o.target_sdf[0] = -x;
@@ -792,7 +807,7 @@ HJB_TEST(solvers_2d_report_overflow) {
         const SolveResult before = s.solve(g, v0, options(0.3, s.accuracy), 1.0);
         for (bool with_obstacle : {false, true}) {
             SolveOptions o = options(0.3, s.accuracy);
-            if (with_obstacle) o.obstacle_sdf.assign(g.total_points, -1.0);
+            if (with_obstacle) o.obstacles = hjb::ObstacleDistance(std::vector<double>(g.total_points, -1.0));
             CHECK(throws<hjb::SolveError>([&] { s.solve(g, huge, o, 1.0); }), "%s, %s obstacle: V0 x 1e200 throws SolveError",
                   s.name, with_obstacle ? "with" : "without");
         }

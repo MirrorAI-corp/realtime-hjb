@@ -35,11 +35,6 @@ ArrayND disc(const Grid& g, double x, double y, double r) {
     return hjb::shapeCylinder(g, {false, false, true}, {x, y, 0}, r);
 }
 
-std::vector<double> negated(const ArrayND& a) {
-    std::vector<double> v = a.hostVec();
-    for (double& x : v) x = -x;
-    return v;
-}
 
 double maxDifference(const ArrayND& a, const ArrayND& b) {
     double worst = a.size() == b.size() ? 0.0 : INFINITY;
@@ -203,7 +198,7 @@ HJB_TEST(air3d_obstacle_overlapping_the_target) {
     const int free_tube = cellsInside(solveGPU_Air3D(g, v0, air3dOptions(1.0, Precision::FP32), 5, 5, 1).final_data);
     for (Precision p : kBoth) {
         SolveOptions o = air3dOptions(1.0, p);
-        o.obstacle_sdf = negated(wall);
+        o.obstacles = hjb::ObstacleDistance(negated(wall.hostVec()));
         SolveResult r = solveGPU_Air3D(g, v0, o, 5.0, 5.0, 1.0);
         int overlap = 0, reached_inside = 0;
         for (int i = 0; i < g.total_points; ++i) {
@@ -261,8 +256,8 @@ HJB_TEST(air3d_steep_initial_data_in_fp32) {
     }
 }
 
-// Walls five cells thick with doorways two cells wide, as a signed distance and as
-// a mask. In relative coordinates and without turning, positions change at up to v_a + v_b = 10.
+// Walls five cells thick with doorways two cells wide, as a distance, as a mask and
+// as a mask passed off as a distance. In relative coordinates and without turning, positions change at up to v_a + v_b = 10.
 HJB_TEST(air3d_narrow_doorways_are_no_targets) {
     const Grid g = Grid::create(3, {-12, -12, 0}, {12, 12, 2 * M_PI}, {121, 121, 8}, {C, C, P});
     const double h = g.dx[0], w = 2.5 * h, all = hjb::kInfinity;
@@ -274,16 +269,18 @@ HJB_TEST(air3d_narrow_doorways_are_no_targets) {
         const ArrayND level = hjb::shapeRectangle(g, {ends[k], -w, -all}, {ends[k + 1], w, all});
         for (int i = 0; i < g.total_points; ++i) wall[i] = std::max({wall[i], -upright[i], -level[i]});
     }
-    std::vector<double> mask = wall;
-    for (double& x : mask) x = x > 0 ? 1e6 : -1e6;
-    for (Precision p : kBoth) for (bool as_mask : {false, true}) {
+    std::vector<double> high = wall;
+    for (double& x : high) x = x > 0 ? 1e6 : -1e6;
+    const char* const forms[] = {"distance", "mask", "mask as a distance"};
+    for (Precision p : kBoth) for (int form = 0; form < 3; ++form) {
         SolveOptions o = air3dOptions(0.3, p);
-        o.obstacle_sdf = as_mask ? mask : wall;
+        if (form == 1) o.obstacles = maskOf(wall);
+        else o.obstacles = hjb::ObstacleDistance(form == 0 ? wall : high);
         const SolveResult r = solveGPU_Air3D(g, v0, o, 5.0, 5.0, 0.0);
         int wrong = 0;
         for (int i = 0; i < g.total_points; ++i) wrong += r.final_data[i] <= 0 && v0[i] > 10 * 0.3 + 2 * h;
         CHECK(wrong == 0 && cellsInside(r.final_data) > cellsInside(v0), "%s, %s: %d cells reached, %d of them out of reach",
-              name(p), as_mask ? "mask" : "distance", cellsInside(r.final_data), wrong);
+              name(p), forms[form], cellsInside(r.final_data), wrong);
     }
 }
 
@@ -368,8 +365,8 @@ HJB_TEST(air3d_rejects_unusable_arguments) {
     CHECK(rejects([&] { solveGPU_Air3D(g, v0, o, 5, 5, INFINITY); }, "omega_max"), "omega_max infinite");
     CHECK(rejects([&] { solveGPU_Air3D(g, v0, o, 5, 5, -1); }, "omega_max"), "omega_max < 0");
     CHECK(rejects([&] { solveGPU_Air3D(g, v0, o, 5, 1e39, 1); }, "v_b"), "v_b too large for FP32");
-    CHECK(rejects([&] { SolveOptions q = o; q.obstacle_sdf.assign(7, 0.0); solveGPU_Air3D(g, v0, q, 5, 5, 1); }, "obstacle_sdf"),
-          "obstacle_sdf of the wrong length");
+    CHECK(rejects([&] { SolveOptions q = o; q.obstacles = hjb::ObstacleMask(std::vector<bool>(7)); solveGPU_Air3D(g, v0, q, 5, 5, 1); },
+                  "obstacles has 7 entries"), "obstacles of the wrong length");
 }
 
 // Axes that need more than 65535 blocks of 4 cells, which a launch in compact

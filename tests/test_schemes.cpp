@@ -57,7 +57,7 @@ Problem swapAxes(const Problem& p) {
     q.grid = Grid::create(g.dim, swapAxes(g.min, g.dim), swapAxes(g.max, g.dim), swapAxes(g.N, g.dim), swapAxes(g.bdry, g.dim));
     const auto turn = [&](ArrayND& a) { a.hostVec() = swapAxes(a.hostVec(), g, q.grid); };
     turn(q.v0);
-    q.options.obstacle_sdf = swapAxes(p.options.obstacle_sdf, g, q.grid);
+    q.options.obstacles = hjb::ObstacleDistance(swapAxes(obstacleValues(p.options), g, q.grid));
     q.options.target_sdf = swapAxes(p.options.target_sdf, g, q.grid);
     q.options.initial_labels = swapAxes(p.options.initial_labels, g, q.grid);
     if (g.dim == 4) {   // wall_mask, and ego_speed_map on the first two axes
@@ -100,8 +100,10 @@ HJB_TEST(schemes_treat_x_and_y_alike) {
 // overflow. The jumps at the obstacle make |grad V| about 30 times the scale.
 HJB_TEST(schemes_at_large_gradients) {
     const auto scaled = [](Problem p, double scale) {
-        for (std::vector<double>* data : {&p.v0.hostVec(), &p.options.obstacle_sdf, &p.options.target_sdf})
+        std::vector<double> obstacle = obstacleValues(p.options);
+        for (std::vector<double>* data : {&p.v0.hostVec(), &obstacle, &p.options.target_sdf})
             for (double& v : *data) v *= scale;
+        p.options.obstacles = hjb::ObstacleDistance(obstacle);
         SolveResult r = p.solve();
         for (double& v : r.final_data.hostVec()) v /= scale;
         return r;
@@ -119,19 +121,21 @@ HJB_TEST(schemes_at_large_gradients) {
     }
 }
 
-// Only the sign of obstacle_sdf decides what is reached, so a mask gives the same
+// Only the sign of an obstacle decides what is reached, so a mask gives the same
 // result at any height from the largest |V0| outside the obstacle upwards. Inside
 // the obstacle V is the height itself.
 HJB_TEST(schemes_ignore_the_height_of_obstacles) {
     for (const Problem& p : problems()) {
-        if (p.options.obstacle_sdf.empty()) continue;   // not supported
-        const std::vector<double>& sdf = p.options.obstacle_sdf;
+        const std::vector<double> sdf = obstacleValues(p.options);
+        if (sdf.empty()) continue;   // not supported
         double largest = 0.0;
         for (std::size_t i = 0; i < sdf.size(); ++i)
             if (sdf[i] <= 0) largest = std::max(largest, std::fabs(p.v0[int(i)]));
         const auto solve = [&](double height) {
             Problem q = p;
-            for (double& x : q.options.obstacle_sdf) x = x > 0 ? height : -height;
+            std::vector<double> mask = sdf;
+            for (double& x : mask) x = x > 0 ? height : -height;
+            q.options.obstacles = hjb::ObstacleDistance(mask);
             return q.solve();
         };
         const SolveResult low = solve(largest);
@@ -221,7 +225,7 @@ HJB_TEST(schemes_drifter_mirrored_wind) {
         if (p.name.find("drifter") == std::string::npos) continue;
         const Grid g = square(41);
         p.grid = g;
-        p.options.obstacle_sdf.clear();
+        p.options.obstacles = {};
         p.options.target_sdf.clear();
         p.options.initial_labels.clear();
         p.options.tMax = 1.0;

@@ -27,11 +27,18 @@ public:
     Validator(const char* solver, const Grid& grid, bool single_precision);
 
     /// Grid of the right dimension, V0 of the right size and finite, usable
-    /// tMax and factorCFL, obstacle_sdf / target_sdf of the right size without
-    /// NaN (or empty). With `constraints_supported == false` a non-empty
-    /// obstacle_sdf or target_sdf is rejected instead.
+    /// tMax and factorCFL, obstacles / target_sdf of the right size without NaN
+    /// (or empty), obstacles for this grid and with a free point. With
+    /// `constraints_supported == false` obstacles and a non-empty target_sdf are
+    /// rejected instead.
     void problem(int dim, const ArrayND& initial_data, const SolveOptions& opts,
                  bool constraints_supported = true) const;
+
+    /// A grid of `dim` dimensions that Grid::create could have made.
+    void grid(int dim) const;
+
+    /// One entry per grid point.
+    void entries(const char* name, std::size_t size) const;
 
     /// Finite and not negative.
     void speed(const char* name, double value) const;

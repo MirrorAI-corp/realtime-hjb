@@ -5,8 +5,10 @@
 
 #include "core/types.hpp"
 #include "core/array_nd.hpp"
+#include "obstacles.hpp"
 
 #include <cstdint>
+#include <variant>
 #include <vector>
 
 namespace hjb {
@@ -66,35 +68,34 @@ struct SolveOptions {
     /// solvers; the 4D solver also reports every 50th step).
     bool verbose = false;
 
-    /// Optional per-cell obstacle term, V <- max(V, obstacle_sdf). Pass the
-    /// negated signed distance to the obstacle (positive inside it) to keep
-    /// states inside the obstacle out of the reachable set. It is applied to
-    /// initial_data, to the starting values of the time-to-reach and after every
-    /// time step.
+    /// Optional obstacles, which keep the blocked states out of the reachable set:
+    /// V <- max(V, distance), applied to initial_data, to the starting values of the
+    /// time-to-reach and after every time step.
     ///
-    /// Pass a signed distance in the units of initial_data if you have one. If
-    /// obstacle_sdf is much steeper or flatter than initial_data where it crosses
-    /// zero, as a mask or a cost map is, the solve uses only its sign: it takes the
-    /// signed distance to the same cells instead. On the host the comparison costs
-    /// 0.7 ms on a 200 x 200 grid and 9 ms on 101^3, with the distance 1.1 and 53 ms.
-    /// final_data is still at least obstacle_sdf.
+    ///     const auto map = hjb::obstacleDistance(grid, hjb::ObstacleMask(blocked));   // once
+    ///     opts.obstacles = map;
     ///
-    /// Empty means unused; otherwise the length must equal grid.total_points.
-    /// -infinity is allowed where there is no obstacle; NaN and +infinity are
-    /// not, and neither is a term that is positive everywhere. The 4D solver
-    /// rejects this option and takes wall_mask instead.
+    /// An ObstacleMask can be assigned directly too, with the same result. Every
+    /// solve then computes the distance again, and the first one says so on stderr.
+    /// To convert a map that changes for every solve without that message, call
+    /// obstacleDistance() yourself.
     ///
-    /// A cell with obstacle_sdf > 0 is never in the set {V <= 0}. Where that set
-    /// is the unsafe one, as in Air3D, this reports the cell as safe. See
-    /// "Obstacles and reach-avoid" in docs/concepts.md. Make obstacles at least
-    /// 4 cells thick and use BoundaryType::ExtrapolateClamped with them.
-    std::vector<double> obstacle_sdf;
+    /// Empty, the default, means no obstacles. Otherwise there must be one entry per
+    /// grid point and a point that is not blocked. The 4D solver rejects obstacles
+    /// and takes wall_mask instead.
+    ///
+    /// A blocked cell is never in the set {V <= 0}. Where that set is the unsafe one,
+    /// as in Air3D, this reports the cell as safe. See "Obstacles and reach-avoid" in
+    /// docs/concepts.md. Make obstacles at least 4 cells thick and use
+    /// BoundaryType::ExtrapolateClamped with them.
+    std::variant<ObstacleDistance, ObstacleMask> obstacles;
 
     /// Optional per-cell target term, V <- min(V, target_sdf), applied at the
     /// same times and before the obstacle term. The two together constrain V to
-    /// max(obstacle_sdf, min(target_sdf, V)), the reach-avoid value function:
-    /// where a target and an obstacle overlap, the obstacle wins. The same rules
-    /// for length and values apply, with +infinity where there is no target.
+    /// max(obstacles, min(target_sdf, V)), the reach-avoid value function: where a
+    /// target and an obstacle overlap, the obstacle wins. Empty means unused;
+    /// otherwise the length must equal grid.total_points. +infinity is allowed where
+    /// there is no target; NaN and -infinity are not.
     std::vector<double> target_sdf;
 
     /// Value clamp for the 4D pursuit-evasion solver, applied after each RK3

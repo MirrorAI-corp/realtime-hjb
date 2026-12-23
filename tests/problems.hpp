@@ -32,9 +32,10 @@ struct Problem {
 /// V0 with the obstacle and target terms applied: V at time 0.
 inline std::vector<double> constrainedV0(const Problem& p) {
     std::vector<double> v = p.v0.hostVec();
+    const std::vector<double> obstacle = obstacleValues(p.options);
     for (std::size_t i = 0; i < v.size(); ++i) {
         if (!p.options.target_sdf.empty()) v[i] = std::min(v[i], p.options.target_sdf[i]);
-        if (!p.options.obstacle_sdf.empty()) v[i] = std::max(v[i], p.options.obstacle_sdf[i]);
+        if (!obstacle.empty()) v[i] = std::max(v[i], obstacle[i]);
         if (p.singlePrecision()) v[i] = float(v[i]);
     }
     return v;
@@ -64,8 +65,7 @@ inline std::vector<Problem> problems() {
         lower[0] = -0.1 * size;
         upper[0] = 0.3 * size;
         center[0] = 0.5 * size;
-        p.options.obstacle_sdf = shapeRectangle(p.grid, lower, upper).hostVec();
-        for (double& x : p.options.obstacle_sdf) x = -x;
+        p.options.obstacles = ObstacleDistance(negated(shapeRectangle(p.grid, lower, upper).hostVec()));
         p.options.target_sdf = shapeCylinder(p.grid, {false, false, true, true}, center, 0.3 * size).hostVec();
     };
 

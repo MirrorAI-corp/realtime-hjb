@@ -10,10 +10,10 @@ Options every solver reads: `tMax`, `factorCFL`, `computeTTR`,
 
 | Solver | Scheme | Precision | Other options |
 |---|---|---|---|
-| `solveGPU_HolonomicL2` | WENO5 + RK3, ENO2 or first order (`accuracy`) | FP64 | `obstacle_sdf`, `target_sdf` |
-| `solveGPU_DoubleIntegrator2D` | WENO5 + RK3 | FP64 | `obstacle_sdf`, `target_sdf` |
-| `solveGPU_Drifter` | WENO5 + RK3 or first order (`accuracy`) | FP32, FP64 | `obstacle_sdf`, `target_sdf`, `initial_labels` |
-| `solveGPU_Air3D` | WENO5 + RK3 | FP32, FP64 | `obstacle_sdf`, `target_sdf`, `verbose` |
+| `solveGPU_HolonomicL2` | WENO5 + RK3, ENO2 or first order (`accuracy`) | FP64 | `obstacles`, `target_sdf` |
+| `solveGPU_DoubleIntegrator2D` | WENO5 + RK3 | FP64 | `obstacles`, `target_sdf` |
+| `solveGPU_Drifter` | WENO5 + RK3 or first order (`accuracy`) | FP32, FP64 | `obstacles`, `target_sdf`, `initial_labels` |
+| `solveGPU_Air3D` | WENO5 + RK3 | FP32, FP64 | `obstacles`, `target_sdf`, `verbose` |
 | `solveGPU_PursuitEvasion4D` | WENO5 + RK3 | FP32, FP64 | `value_clip_lo`, `value_clip_hi`, `verbose` |
 
 The default `accuracy` is `Low`, the first-order scheme, and the default
@@ -31,14 +31,15 @@ A solver throws `std::invalid_argument`, before any GPU work, for
 - an array of the wrong length: `initial_data`, the flow fields, and any optional
   array that is not empty;
 - NaN or infinity in the inputs, also a number too large for FP32 in an FP32
-  solve. `obstacle_sdf` may be -infinity and `target_sdf` +infinity where they
-  have no effect;
-- an `obstacle_sdf` that is positive everywhere, which leaves no free cell;
+  solve. An `ObstacleDistance` may be -infinity and `target_sdf` +infinity where
+  they have no effect;
+- `obstacles` that block every cell, or that `obstacleDistance` computed for another
+  grid;
 - a negative speed, input bound or `tMax`, a `factorCFL` outside (0, 1], or a
   horizon that needs more than 1e8 time steps.
 
 The sections below list what each solver checks in addition. Options a solver
-does not read are ignored, except that the 4D solver rejects `obstacle_sdf` and
+does not read are ignored, except that the 4D solver rejects `obstacles` and
 `target_sdf`. [Using RealtimeHJB in your project](using-in-your-project.md#errors)
 describes the errors during a solve.
 
@@ -136,7 +137,7 @@ Anything else is rejected.
   states from which the pursuer can force a collision within tMax.
 - No-go regions: a further unsafe region in relative coordinates belongs in
   `initial_data`, through `std::min(collision[i], region[i])`. Do not pass it as
-  `obstacle_sdf`: that keeps states out of the tube, which here means "safe".
+  `obstacles`: that keeps states out of the tube, which here means "safe".
 - `v_a`, `v_b` and `omega_max` are three plain numbers and easy to swap without any
   error: v_a is the evader's speed, v_b the pursuer's.
 - Flux: Lax-Friedrichs with per-cell bounds.
@@ -179,7 +180,7 @@ agent is the pursuer (control, speed up to v_ego); the other agent evades
   through a wall.
 - `ego_speed_map`: the ego agent's speed limit as a function of its own
   position, N0 x N1 values in [0, v_ego]; others are rejected.
-- `obstacle_sdf` and `target_sdf` are rejected.
+- `obstacles` and `target_sdf` are rejected.
 - `value_clip_lo`, `value_clip_hi`: V is clamped to this range after every
   stage, as a guard against runaway values (default -50 to 50). There is no need
   to tune it: where it would cut into the range of `initial_data`, the solver
@@ -202,7 +203,8 @@ in `src/detail/`:
   `initial_data` and the options, `field()` and `speed()` your own inputs, and
   `timeStep()` turns the sum of the bounds divided by dx_i into the largest
   stable dt.
-- `obstacle_term.hpp`: `ObstacleTerm` replaces masks by signed distances. Upload its
+- `obstacle_term.hpp`: `ObstacleTerm` turns `opts.obstacles` into what the scheme
+  needs. Upload its
   `initialData()` and `values()`, pass its `height()` to `initState()` and call its
   `restore()` after `downloadValue()`.
 - `runtime.cuh`: `Session` owns the stream and the device memory of one solve.

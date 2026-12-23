@@ -37,7 +37,7 @@ namespace gpu {
 /// Scheme: WENO5 + TVD-RK3 (VeryHigh/High) or first-order upwind + forward
 /// Euler (Low/Medium), FP32 or FP64. Lax-Friedrichs dissipation with the exact
 /// bound |w_i(x)| + |a_max - b_max| at each cell; the time step uses its
-/// maximum over the grid. Uses obstacle_sdf, target_sdf and initial_labels.
+/// maximum over the grid. Uses obstacles, target_sdf and initial_labels.
 ///
 /// Long horizons: with BoundaryType::Extrapolate and WENO5, round-off at the
 /// edge of the grid grows, and after about three crossings of the domain

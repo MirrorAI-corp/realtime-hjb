@@ -34,12 +34,12 @@ namespace gpu {
 /// No-go regions: a further unsafe region in the relative coordinates belongs
 /// in the initial data,
 ///     initial_data[i] = std::min(collision[i], no_go_sdf[i]);
-/// Do not pass it as SolveOptions::obstacle_sdf. That option takes states out
+/// Do not pass it as SolveOptions::obstacles. That option takes states out
 /// of the tube, and here the tube is the unsafe set, so the states inside the
 /// region would be reported as safe.
 ///
 /// Scheme: WENO5 + TVD-RK3 with per-cell Lax-Friedrichs bounds, in FP32 or
-/// FP64, whatever SolveOptions::accuracy says. Uses obstacle_sdf and
+/// FP64, whatever SolveOptions::accuracy says. Uses obstacles and
 /// target_sdf when given. `verbose` prints one line before and one after the
 /// solve.
 ///

@@ -19,13 +19,14 @@ namespace gpu {
 // SolveResult::ttr is the minimum time to reach it.
 //
 // They run in FP64 whatever opts.precision says, and read opts.tMax, factorCFL,
-// computeTTR, restrictUpdate, obstacle_sdf and target_sdf.
+// computeTTR, restrictUpdate, obstacles and target_sdf.
 //
 // Exceptions: std::invalid_argument, before any GPU work, if
 //   - the grid is not 2D, or was not built with Grid::create,
 //   - initial_data does not have grid.total_points finite entries,
-//   - obstacle_sdf or target_sdf is neither empty nor of that length, or holds
-//     NaN, +infinity (obstacle) or -infinity (target),
+//   - obstacles or target_sdf is neither empty nor of that length, or holds
+//     NaN, +infinity (obstacles) or -infinity (target),
+//   - obstacles blocks every point, or was computed for another grid,
 //   - opts.tMax or inputBound is negative or not finite, or opts.factorCFL is
 //     outside (0, 1],
 //   - the horizon needs more than 1e8 time steps;

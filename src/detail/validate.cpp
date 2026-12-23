@@ -9,6 +9,7 @@
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
+#include <variant>
 
 namespace hjb {
 namespace detail {
@@ -20,8 +21,7 @@ void Validator::fail(const std::string& message) const {
     throw std::invalid_argument(std::string(solver_) + ": " + message);
 }
 
-void Validator::problem(int dim, const ArrayND& initial_data, const SolveOptions& opts,
-                        bool constraints_supported) const {
+void Validator::grid(int dim) const {
     if (grid_.dim != dim)
         fail("needs a " + std::to_string(dim) + "D grid, got " + std::to_string(grid_.dim) + "D");
     long long total = 1;
@@ -34,30 +34,48 @@ void Validator::problem(int dim, const ArrayND& initial_data, const SolveOptions
         if (total > INT_MAX - 256) fail("the grid has too many points for one solve");
     }
     if (total != grid_.total_points) fail("the grid is not valid; build it with Grid::create");
+}
 
-    field("initial_data", initial_data.data(), std::size_t(initial_data.size()), std::size_t(total));
+void Validator::problem(int dim, const ArrayND& initial_data, const SolveOptions& opts,
+                        bool constraints_supported) const {
+    grid(dim);
+    field("initial_data", initial_data.data(), std::size_t(initial_data.size()), std::size_t(grid_.total_points));
 
     if (!std::isfinite(opts.tMax) || opts.tMax < 0)
         fail("tMax must be finite and not negative, got " + std::to_string(opts.tMax));
     if (!(opts.factorCFL > 0) || !(opts.factorCFL <= 1))
         fail("factorCFL must be in (0, 1], got " + std::to_string(opts.factorCFL));
 
-    if (!constraints_supported && !(opts.obstacle_sdf.empty() && opts.target_sdf.empty()))
-        fail("obstacle_sdf and target_sdf are not supported by this solver (see docs/solvers.md)");
+    const bool obstacles = !std::visit([](const auto& o) { return o.empty(); }, opts.obstacles);
+    if (!constraints_supported && (obstacles || !opts.target_sdf.empty()))
+        fail("obstacles and target_sdf are not supported by this solver (see docs/solvers.md)");
     // An entry that never takes effect may be infinite: -inf means "no
     // obstacle here", +inf "no target here".
-    constraint("obstacle_sdf", opts.obstacle_sdf, -1.0);
     constraint("target_sdf", opts.target_sdf, +1.0);
-    const std::vector<double>& obstacle = opts.obstacle_sdf;
-    if (!obstacle.empty() && *std::min_element(obstacle.begin(), obstacle.end()) > 0.0)
-        fail("obstacle_sdf is positive everywhere, so there is no free cell; it must be negative outside obstacles");
+    if (!obstacles) return;
+    bool any_free = false;
+    if (const auto* distance = std::get_if<ObstacleDistance>(&opts.obstacles)) {
+        const std::vector<double>& d = distance->values();
+        constraint("obstacles", d, -1.0);
+        if (!distance->fits(grid_)) fail("obstacles is the distance for another grid; compute it for this one with obstacleDistance");
+        any_free = *std::min_element(d.begin(), d.end()) <= 0.0;
+    } else {
+        const std::vector<bool>& blocked = std::get<ObstacleMask>(opts.obstacles).values();
+        entries("obstacles", blocked.size());
+        any_free = std::find(blocked.begin(), blocked.end(), false) != blocked.end();
+    }
+    if (!any_free) fail("obstacles block every point of the grid; a distance must be negative outside obstacles");
+}
+
+void Validator::entries(const char* name, std::size_t size) const {
+    if (size != std::size_t(grid_.total_points))
+        fail(std::string(name) + " has " + std::to_string(size) + " entries, the grid has " +
+             std::to_string(grid_.total_points) + " points");
 }
 
 void Validator::constraint(const char* name, const std::vector<double>& data, double unused_sign) const {
     if (data.empty()) return;
-    if (data.size() != std::size_t(grid_.total_points))
-        fail(std::string(name) + " has " + std::to_string(data.size()) + " entries, the grid has " +
-             std::to_string(grid_.total_points) + " points");
+    entries(name, data.size());
     for (std::size_t i = 0; i < data.size(); ++i) {
         // Rejects NaN and the infinity (or float overflow) that would take effect.
         if (!(data[i] * unused_sign >= -max_abs_)) {

@@ -576,8 +576,10 @@ HJB_TEST(pe4d_rejects_unusable_arguments) {
         rejected("ego_speed_map value outside [0, v_ego]", "ego_speed_map", o, 1.0, 0.7, none, with(map, x));
 
     hjb::SolveOptions bad = o;
-    bad.obstacle_sdf.assign(np, 1.0);
-    rejected("obstacle_sdf", "obstacle_sdf", bad, 1.0, 0.7, none, none);
+    bad.obstacles = hjb::ObstacleDistance(std::vector<double>(np, -1.0));
+    rejected("a distance to obstacles", "obstacles and target_sdf are not supported", bad, 1.0, 0.7, none, none);
+    bad.obstacles = hjb::ObstacleMask(std::vector<bool>(np));
+    rejected("a mask of obstacles", "obstacles and target_sdf are not supported", bad, 1.0, 0.7, none, none);
     bad = o; bad.target_sdf.assign(np, 1.0);
     rejected("target_sdf", "target_sdf", bad, 1.0, 0.7, none, none);
     bad = o; bad.value_clip_lo = 50; bad.value_clip_hi = -50;

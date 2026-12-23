@@ -232,7 +232,7 @@ HJB_TEST(drifter_sealed_ring_stays_sealed) {
         const ArrayND v0 = hjb::shapeSphere(g, {0, 0}, 0.15);
         Flow flow(g, {0.4, 0.0});
         SolveOptions o;
-        o.obstacle_sdf.resize(g.total_points);
+        std::vector<double> ring(g.total_points);
         std::vector<int> outside;
         forEachPoint(g, [&](int i, const double* x) {
             if (c.cellular) {
@@ -240,9 +240,10 @@ HJB_TEST(drifter_sealed_ring_stays_sealed) {
                 flow.y[i] = 0.5 * std::cos(2 * x[0]);
             }
             const double q = c.cellular ? std::max(std::fabs(x[0]), std::fabs(x[1])) : std::hypot(x[0], x[1]);
-            o.obstacle_sdf[i] = 0.05 - std::fabs(q - 0.55);
+            ring[i] = 0.05 - std::fabs(q - 0.55);
             if (q > 0.6 + 1e-9) outside.push_back(i);
         });
+        o.obstacles = hjb::ObstacleDistance(ring);
         o.tMax = c.t;
         for (const Level& l : kLevels) {
             if (c.n == 200 && l.precision == Precision::FP64) continue;   // slow
@@ -280,7 +281,7 @@ HJB_TEST(drifter_clamped_edge_in_outward_wind) {
     }
 }
 
-// A closed round wall, three cells thick, given as a mask of height +-H. As it is,
+// A closed round wall, three cells thick, given as a distance of +-H. As it is,
 // WENO5 would undershoot beside it by about 2e-5 H, and from 1e4 on the values
 // outside would drop below zero.
 HJB_TEST(drifter_tall_walls_do_not_leak) {
@@ -301,11 +302,12 @@ HJB_TEST(drifter_tall_walls_do_not_leak) {
             for (bool in_v0 : {false, true}) {   // the wall also raises V0
                 ArrayND start = v0;
                 SolveOptions o = options(1.5, l.accuracy, l.precision);
-                o.obstacle_sdf.resize(g.total_points);
+                std::vector<double> high(g.total_points);
                 for (int i = 0; i < v0.size(); ++i) {
-                    o.obstacle_sdf[i] = wall[i] ? height : -height;
+                    high[i] = wall[i] ? height : -height;
                     if (in_v0 && wall[i]) start[i] = height;
                 }
+                o.obstacles = hjb::ObstacleDistance(high);
                 const SolveResult r = hjb::gpu::solveGPU_Drifter(g, start, o, flow.x, flow.y, 1.0, 0.0);
                 int leaked = 0, lowered = 0, inside = 0;
                 for (int i = 0; i < v0.size(); ++i) {
@@ -411,15 +413,15 @@ HJB_TEST(drifter_cluttered_map) {
                 do c[k] = {uniform(-0.9, 0.9), uniform(-0.9, 0.9)}; while (std::hypot(c[k].x, c[k].y) < 0.15 + radius[k]);
             }
             SolveOptions o = options(0.3, l.accuracy, l.precision);
-            o.obstacle_sdf.assign(g.total_points, -kInf);
+            std::vector<double> discs(g.total_points, -kInf);
             forEachPoint(g, [&](int i, const double* x) {
-                for (int k = 0; k < 12; ++k)
-                    o.obstacle_sdf[i] = std::max(o.obstacle_sdf[i], radius[k] - std::hypot(x[0] - c[k].x, x[1] - c[k].y));
+                for (int k = 0; k < 12; ++k) discs[i] = std::max(discs[i], radius[k] - std::hypot(x[0] - c[k].x, x[1] - c[k].y));
             });
+            o.obstacles = hjb::ObstacleDistance(discs);
             const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, still.x, still.y, 1.0, 0.0);
-            for (double& x : o.obstacle_sdf) x = x > 0 ? 1e6 : -1e6;
+            o.obstacles = maskOf(discs);
             ArrayND raised = v0;   // every other map has the mask in V0 too
-            for (int i = 0; i < v0.size(); ++i) if (map % 2 && o.obstacle_sdf[i] > 0) raised[i] = 1e6;
+            for (int i = 0; i < v0.size(); ++i) if (map % 2 && discs[i] > 0) raised[i] = 1e6;
             const SolveResult mask = hjb::gpu::solveGPU_Drifter(g, raised, o, still.x, still.y, 1.0, 0.0);
             for (int i = 0; i < v0.size(); ++i) {
                 const bool far = v0[i] > 0.3 + 2 * g.dx[0];
@@ -446,10 +448,9 @@ HJB_TEST(drifter_obstacle_and_target_terms) {
     v0.fill(1.0);   // nothing reached at the start: the target comes from target_sdf
     SolveOptions o;
     o.target_sdf = hjb::shapeSphere(g, {p.x, p.y}, r).hostVec();
-    o.obstacle_sdf.resize(g.total_points);
-    forEachPoint(g, [&](int i, const double* x) {
-        o.obstacle_sdf[i] = std::min(std::min(x[0] - x0, x1 - x[0]), top - x[1]);
-    });
+    std::vector<double> wall(g.total_points);
+    forEachPoint(g, [&](int i, const double* x) { wall[i] = std::min(std::min(x[0] - x0, x1 - x[0]), top - x[1]); });
+    o.obstacles = hjb::ObstacleDistance(wall);
     // Shortest path from x to p, minus r.
     const double from_left_corner = std::hypot(x0 - p.x, top - p.y) - r;
     auto exact = [&](const double* x) {
@@ -483,12 +484,13 @@ HJB_TEST(drifter_obstacle_overlaps_target) {
     SolveOptions o = options(0.8, AccuracyLevel::VeryHigh, Precision::FP32);
     o.initial_labels = fleet.labels;
     o.target_sdf = hjb::shapeSphere(g, {0.0, -0.6}, 0.15).hostVec();
-    o.obstacle_sdf.resize(g.total_points);
-    forEachPoint(g, [&](int i, const double* x) { o.obstacle_sdf[i] = x[0] + 0.3 - 1e-6; });   // blocks x > -0.3
+    std::vector<double> wall(g.total_points);
+    forEachPoint(g, [&](int i, const double* x) { wall[i] = x[0] + 0.3 - 1e-6; });   // blocks x > -0.3
+    o.obstacles = hjb::ObstacleDistance(wall);
     const SolveResult r = hjb::gpu::solveGPU_Drifter(g, fleet.v0, o, flow.x, flow.y, 1.0, 0.0);
     int blocked = 0, wrong = 0, free_start = 0, second = 0;
     forEachPoint(g, [&](int i, const double*) {
-        if (o.obstacle_sdf[i] > 0) {
+        if (wall[i] > 0) {
             ++blocked;
             wrong += r.final_data[i] <= 0 || std::isfinite(r.ttr[i]) || r.labels[i] != kVoronoiLabelInvalid;
         } else if (fleet.v0[i] <= 0) {
@@ -593,13 +595,14 @@ HJB_TEST(drifter_labels_in_a_flow_with_an_obstacle) {
     const Fleet fleet(g, agents, 0.05);
     Flow flow(g, {0, 0});
     SolveOptions o = options(0.9, AccuracyLevel::VeryHigh, Precision::FP32);
-    o.obstacle_sdf.resize(g.total_points);
+    std::vector<double> wall(g.total_points);
     forEachPoint(g, [&](int i, const double* x) {
         const double e = std::exp(-(x[0] * x[0] + x[1] * x[1]) / 0.18);
         flow.x[i] = 0.2 - 2 * x[1] * e;
         flow.y[i] = 2 * x[0] * e;
-        o.obstacle_sdf[i] = std::min(0.05 - std::fabs(x[0] - 0.2), std::max(x[1], -0.15 - x[1]));
+        wall[i] = std::min(0.05 - std::fabs(x[0] - 0.2), std::max(x[1], -0.15 - x[1]));
     });
+    o.obstacles = hjb::ObstacleDistance(wall);
     for (AccuracyLevel a : {AccuracyLevel::VeryHigh, AccuracyLevel::Low}) {
         o.accuracy = a;
         std::vector<ArrayND> single;
@@ -665,8 +668,9 @@ HJB_TEST(drifter_labels_do_not_cross_a_diagonal_wall) {
     const Fleet fleet(g, {{-0.5, 0.1}, {0.3, 0.2}}, 0.06);
     SolveOptions o = options(1.5, AccuracyLevel::Low, Precision::FP32);
     o.initial_labels = fleet.labels;
-    o.obstacle_sdf.resize(g.total_points);
-    for (int i = 0; i < g.total_points; ++i) o.obstacle_sdf[i] = (i / 101 == i % 101 ? 0.5 : -0.5) * g.dx[0];
+    std::vector<double> wall(g.total_points);
+    for (int i = 0; i < g.total_points; ++i) wall[i] = (i / 101 == i % 101 ? 0.5 : -0.5) * g.dx[0];
+    o.obstacles = hjb::ObstacleDistance(wall);
     for (double wind : {-0.5, 0.0, 0.5}) {
         const Flow flow(g, {wind, 0.0});
         const SolveResult r = hjb::gpu::solveGPU_Drifter(g, fleet.v0, o, flow.x, flow.y, 1.0, 0.0);
@@ -714,7 +718,7 @@ HJB_TEST(drifter_rejects_unusable_arguments) {
     rejected("a 1D grid", "2D grid", [](Args& a) { a.grid = Grid::create(1, {-1}, {1}, {41}, {E}); });
     rejected("an initial_data of the wrong length", "initial_data has", [](Args& a) { a.v0.resize(40); });
     rejected("NaN in initial_data", "initial_data[3]", [&](Args& a) { a.v0[3] = nan; });
-    rejected("an obstacle_sdf of the wrong length", "obstacle_sdf has", [](Args& a) { a.opts.obstacle_sdf.assign(5, -1.0); });
+    rejected("obstacles of the wrong length", "obstacles has", [](Args& a) { a.opts.obstacles = hjb::ObstacleMask(std::vector<bool>(5)); });
     rejected("NaN in target_sdf", "target_sdf[0]", [&](Args& a) { a.opts.target_sdf.assign(a.v0.size(), nan); });
     rejected("a negative tMax", "tMax", [](Args& a) { a.opts.tMax = -1.0; });
     rejected("infinity as tMax", "tMax", [](Args& a) { a.opts.tMax = kInf; });
@@ -724,7 +728,7 @@ HJB_TEST(drifter_rejects_unusable_arguments) {
     // Not errors: labels that take no effect, an infinite "no obstacle here".
     Args a = good;
     for (int i = 0; i < a.v0.size(); ++i) a.opts.initial_labels[i] = i / 41 < 20 ? 0 : 1;
-    a.opts.obstacle_sdf.assign(a.v0.size(), -kInf);
+    a.opts.obstacles = hjb::ObstacleDistance(std::vector<double>(a.v0.size(), -kInf));
     const SolveResult r = hjb::gpu::solveGPU_Drifter(a.grid, a.v0, a.opts, a.wx, a.wy, a.a, a.b);
     CHECK(labelTtrMismatches(r) == 0, "labels on cells with V0 > 0 have no effect");
 }

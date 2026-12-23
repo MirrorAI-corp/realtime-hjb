@@ -2,8 +2,8 @@
 // Copyright 2026 Mirror AI, Corp.
 
 // libFuzzer target for the host-side code: grid construction and indexing,
-// the level-set shapes, queries at continuous states, the .npy writer and the
-// solvers' argument checks. Invalid input must be rejected with the documented
+// the level-set shapes, queries at continuous states, the .npy writer, the
+// distance to obstacles and the solvers' argument checks. Invalid input must be rejected with the documented
 // exception; valid input must give consistent results.
 
 #include "detail/validate.hpp"
@@ -150,6 +150,29 @@ void checkQueries(FuzzedDataProvider& in, const hjb::Grid& g, const hjb::ArrayND
     }
 }
 
+/// The distance must have the sign of the mask, on every valid grid.
+void checkObstacleDistance(FuzzedDataProvider& in, const hjb::Grid& g) {
+    std::vector<bool> blocked(g.total_points, in.ConsumeBool());
+    for (int k = in.ConsumeIntegralInRange<int>(0, 8); k > 0; --k)
+        blocked[in.ConsumeIntegralInRange<int>(0, g.total_points - 1)] = in.ConsumeBool();
+    const bool any_free = std::count(blocked.begin(), blocked.end(), false) > 0;
+    try {
+        const hjb::ObstacleDistance distance = hjb::obstacleDistance(g, hjb::ObstacleMask(blocked));
+        require(any_free && distance.fits(g) && distance.values().size() == blocked.size());
+        for (std::size_t i = 0; i < blocked.size(); ++i)
+            require(blocked[i] ? distance.values()[i] > 0 : distance.values()[i] < 0);
+    } catch (const std::invalid_argument&) {
+        require(!any_free);
+    }
+    hjb::Grid changed = g;
+    changed.N[in.ConsumeIntegralInRange<int>(0, kMaxDim - 1)] = in.ConsumeIntegral<int>();
+    changed.dim = in.ConsumeIntegralInRange<int>(-1, kMaxDim + 1);
+    try {
+        hjb::obstacleDistance(changed, hjb::ObstacleMask(blocked));
+    } catch (const std::invalid_argument&) {
+    }
+}
+
 /// Random arguments of a solve. The Validator must accept them exactly if they
 /// pass the rules restated here.
 void checkValidator(FuzzedDataProvider& in, hjb::Grid g, const hjb::ArrayND& field) {
@@ -164,10 +187,21 @@ void checkValidator(FuzzedDataProvider& in, hjb::Grid g, const hjb::ArrayND& fie
     hjb::SolveOptions opts;
     opts.tMax = anyDouble(in);
     opts.factorCFL = in.ConsumeBool() ? 0.75 : anyDouble(in);
-    for (std::vector<double>* v : {&opts.obstacle_sdf, &opts.target_sdf}) {
+    std::vector<double> distance;
+    for (std::vector<double>* v : {&distance, &opts.target_sdf}) {
         if (in.ConsumeBool()) continue;
         v->assign(in.ConsumeBool() ? points : in.ConsumeIntegralInRange<std::size_t>(0, 2 * points), in.ConsumeBool() ? 1.0 : -1.0);
         if (!v->empty()) (*v)[in.ConsumeIntegralInRange<std::size_t>(0, v->size() - 1)] = anyDouble(in);
+    }
+
+    std::vector<bool> blocked;
+    if (in.ConsumeBool()) {
+        opts.obstacles = hjb::ObstacleDistance(distance);
+    } else {   // a mask with the sign of these values
+        for (double v : distance) blocked.push_back(v > 0);
+        opts.obstacles = hjb::ObstacleMask(blocked);
+        distance.assign(blocked.size(), -1.0);
+        for (std::size_t i = 0; i < blocked.size(); ++i) if (blocked[i]) distance[i] = 1.0;
     }
 
     bool valid = dim == g.dim && std::size_t(v0.size()) == points && opts.tMax >= 0 && opts.tMax <= DBL_MAX &&
@@ -188,11 +222,10 @@ void checkValidator(FuzzedDataProvider& in, hjb::Grid g, const hjb::ArrayND& fie
         valid = valid && product == (long long)points && g.total_points == int(points);
     }
     for (double v : v0.hostVec()) valid = valid && std::fabs(v) <= limit;
-    for (double v : opts.obstacle_sdf) valid = valid && v <= limit;     // -infinity: no obstacle here
+    for (double v : distance) valid = valid && v <= limit;     // -infinity: no obstacle here
     for (double v : opts.target_sdf) valid = valid && v >= -limit;      // +infinity: no target here
-    valid = valid && (opts.obstacle_sdf.empty() ||   // a free cell somewhere
-                      *std::min_element(opts.obstacle_sdf.begin(), opts.obstacle_sdf.end()) <= 0);
-    for (const std::vector<double>* v : {&opts.obstacle_sdf, &opts.target_sdf})
+    valid = valid && (distance.empty() || *std::min_element(distance.begin(), distance.end()) <= 0);   // a free cell somewhere
+    for (const std::vector<double>* v : {&distance, &opts.target_sdf})
         valid = valid && (v->empty() || (constraints_supported && v->size() == points));
 
     const hjb::detail::Validator check("fuzz", g, single);
@@ -279,6 +312,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     checkShapes(g, center, upper, ignore, radius);
     checkWriter(in, g, field);
     checkQueries(in, g, field);
+    checkObstacleDistance(in, g);
     checkValidator(in, g, field);
     return 0;
 }

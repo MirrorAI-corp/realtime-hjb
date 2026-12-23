@@ -175,62 +175,72 @@ gave 0.1 to 3.3 %.
 
 ## Obstacles and reach-avoid
 
-`obstacle_sdf` and `target_sdf` constrain V cell by cell. The solver applies them
-to V0, to the starting values of the TTR and after every time step, in this
+`opts.obstacles` and `opts.target_sdf` constrain V cell by cell. The solver applies
+them to V0, to the starting values of the TTR and after every time step, in this
 order:
 
-V <- max(obstacle_sdf, min(target_sdf, V))
+V <- max(obstacles, min(target_sdf, V))
 
 This is the reach-avoid value function. The obstacle comes last, so where a target
-and an obstacle overlap the state does not count as reached. The obstacle term is
-the *negated* signed distance, positive inside the obstacle:
+and an obstacle overlap the state does not count as reached.
+
+The scheme needs the distance to the edge of the obstacle, positive inside. Most maps
+are masks, which only say whether a cell is blocked. The two have different types, so
+that one cannot be passed for the other by accident. Convert a map once and keep the
+result:
 
 ```cpp
 const hjb::ArrayND wall = hjb::shapeRectangle(grid, {-0.1, -0.5}, {0.1, 0.5});
-opts.obstacle_sdf.resize(grid.total_points);
-for (int i = 0; i < grid.total_points; ++i) opts.obstacle_sdf[i] = -wall[i];
+std::vector<bool> blocked(grid.total_points);
+for (int i = 0; i < grid.total_points; ++i) blocked[i] = wall[i] < 0;
+
+const hjb::ObstacleDistance map = hjb::obstacleDistance(grid, hjb::ObstacleMask(blocked));
+opts.obstacles = map;   // for every solve on this grid
 ```
 
-For several obstacles, take the largest value at each cell.
+The result fits every V0 on the same grid, also one in other units. For another grid
+the solvers reject it.
 
-**Pass a signed distance if you have one, in the units of V0.** Other obstacle terms work
-too, for example a mask of +1 inside and -1 outside, a cost map minus its threshold, or
-a distance in pixels. Beside an obstacle much steeper than V0, WENO5 would create
-targets where there are none, and through a much flatter one the front would pass thin
-walls. So the solver compares the steepness of `obstacle_sdf` where it crosses zero
-with that of V0. From a quarter of that of V0 to 6 times, it is used as it is. Otherwise
-the solver keeps only the sign and solves with the signed distance to the same cells. It
-does so too if V0 jumps at the obstacle.
-
-That distance knows the boundary only to half a cell, and all of this takes time on the
-host in every solve with obstacles:
-
-| Grid | Comparison only | With the distance |
+| `opts.obstacles =` | Use it for | Time per solve at 200^2, 500^2, 51^3, 101^3 |
 |---|---|---|
-| 200^2 | 0.7 ms | 1.1 ms |
-| 500^2 | 1.8 ms | 7.5 ms |
-| 51^3 | 1.2 ms | 5.7 ms |
-| 101^3 | 9.3 ms | 53 ms |
+| `obstacleDistance(grid, mask)`, computed before | a fixed map | 0.2, 1.1, 0.6, 4.6 ms |
+| `ObstacleMask(blocked)` | trying things out | 1.1, 7.4, 6.0, 52 ms |
+| `ObstacleDistance(values)` | a distance that you already have | 0.1, 0.9, 0.4, 3.1 ms |
 
-These are times of the desktop CPU. On a Jetson AGX Thor the comparison takes about as
-long, but with the distance it is 2 ms on 200^2, 11 ms on 51^3 and 100 ms on 101^3. In a
-control loop with a fixed map, compute the distance once and pass it.
+These are times of the desktop CPU, in addition to the solve. On a Jetson AGX Thor the
+first row takes 0.3, 1.4, 0.7 and 6.9 ms and the second 1.7, 11, 9.9 and 87 ms.
+
+- **A mask** gives the same result as the distance computed before. Because every
+  solve computes it again, the first one says so on stderr, once per process. If your
+  map changes for every solve, call `obstacleDistance` each time; then there is no
+  message.
+- **A distance of your own** keeps the edge to a fraction of a cell; one from a mask
+  knows it to half a cell. It is the *negated* signed distance of the shapes in
+  `shapes.hpp`, in the units of V0. For several obstacles, take the largest value at
+  each cell. -infinity means that there is no obstacle nearby.
+- **Do not put anything else into an `ObstacleDistance`.** If the values are more than
+  6 times as steep as V0 where they cross zero, or less than a quarter as steep, or if
+  V0 jumps at the obstacle, the solver uses only their sign, as if they were a mask,
+  and says so once. That catches high masks, cost maps and distances in pixels. A low
+  mask looks like a distance to it. It creates no false targets, but in the problems
+  below it cost up to 4 % of the reached cells.
 
 The table counts the runs in which cells were reported as reached although they are
 too far away or sealed off, on a 201^2 grid. "Others" are eight more forms of the same
-obstacles, from distances in pixels to noisy and blurred masks:
+obstacles given as an `ObstacleDistance`, from distances in pixels to noisy and blurred
+masks:
 
-| Obstacles | Mask, used as it is | Mask, converted | Signed distance | Others |
+| Obstacles | High mask, used as it is | Mask, converted | Signed distance | Others |
 |---|---|---|---|---|
 | 10 to 40 discs at random positions | 52 of 60 | 0 of 60 | 0 of 60 | 0 of 480 |
 | Corridors 2 to 5 cells wide | 5 of 8 | 0 of 8 | 0 of 8 | 0 of 64 |
 | 5-cell walls with doorways 2 and 3 cells wide | 2 of 2 | 0 of 2 | 0 of 2 | 0 of 16 |
 | Sealed room, walls 2 to 6 cells thick | 4 of 80 | 0 of 80 | 0 of 80 | 0 of 640 |
 
-Low masks, 0.3 to 6 times as steep as V0, are used as they are. In the same problems
-they gave no such cells either (nine heights, 1350 runs).
+On 367 random maps with random targets, a mask lost less than 0.1 % of the cells that
+the true distance reached.
 
-Inside an obstacle the returned V is at least `obstacle_sdf`. Behind one, only its sign
+Inside an obstacle the returned V is at least the distance. Behind one, only its sign
 and the TTR mean something: V there can be as low as the obstacle is high in the solve,
 which for a thin wall is a fraction of a cell. A margin such as V <= half a cell then
 counts everything behind the wall as inside the set.

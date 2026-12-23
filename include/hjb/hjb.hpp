@@ -10,6 +10,7 @@
 #include "core/types.hpp"
 #include "core/grid.hpp"
 #include "core/array_nd.hpp"
+#include "obstacles.hpp"
 #include "options.hpp"
 #include "error.hpp"
 #include "query.hpp"

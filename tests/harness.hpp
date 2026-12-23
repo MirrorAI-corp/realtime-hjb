@@ -14,6 +14,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace test {
@@ -60,6 +61,21 @@ inline int cellsInside(const hjb::ArrayND& v) {
     int n = 0;
     for (int i = 0; i < v.size(); ++i) n += v[i] <= 0.0;
     return n;
+}
+/// The values of the distance in `o`, or nothing.
+inline std::vector<double> obstacleValues(const hjb::SolveOptions& o) {
+    const auto* distance = std::get_if<hjb::ObstacleDistance>(&o.obstacles);
+    return distance ? distance->values() : std::vector<double>();
+}
+/// The mask of the points where `distance` is positive.
+inline hjb::ObstacleMask maskOf(const std::vector<double>& distance) {
+    std::vector<bool> blocked(distance.size());
+    for (std::size_t i = 0; i < distance.size(); ++i) blocked[i] = distance[i] > 0;
+    return hjb::ObstacleMask(blocked);
+}
+inline std::vector<double> negated(std::vector<double> v) {
+    for (double& x : v) x = -x;
+    return v;
 }
 inline bool near(double a, double b, double rel) { return std::fabs(a - b) <= rel * std::fabs(b); }
 

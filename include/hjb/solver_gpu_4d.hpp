@@ -54,7 +54,7 @@ namespace gpu {
 /// change which states are captured.
 ///
 /// Throws std::invalid_argument for a wall_mask or ego_speed_map of the wrong
-/// length or with other values than the above, for obstacle_sdf or target_sdf,
+/// length or with other values than the above, for obstacles or target_sdf,
 /// which this solver does not support, and for value_clip_lo >= value_clip_hi;
 /// SolveError if the result is not finite. See also hjb/error.hpp.
 SolveResult solveGPU_PursuitEvasion4D(const Grid& grid,
