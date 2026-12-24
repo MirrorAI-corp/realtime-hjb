@@ -31,9 +31,15 @@ Build options:
 |---|---|---|
 | `HJB_BUILD_EXAMPLES` | ON | build `examples/` |
 | `HJB_BUILD_TESTS` | ON | build `tests/` |
-| `HJB_PE4D_GLOBAL_LF` | OFF | 4D solver: global instead of gradient-local Lax-Friedrichs coefficients |
+| `HJB_BUILD_BENCHMARKS` | OFF | build `benchmarks/hjb_benchmark`, which times the problems of [Performance](performance.md) |
+| `HJB_INSTALL` | ON | add RealtimeHJB to the install step |
+| `HJB_PE4D_GLOBAL_LF` | OFF | 4D solver: global Lax-Friedrichs instead of the Godunov flux |
 
-The first two default to OFF when the library is added to another project.
+The examples, the tests and the install step default to OFF when the library is
+added to another project.
+
+Without `CMAKE_BUILD_TYPE`, the build is optimized (`Release`). `Debug` builds are
+not optimized; to debug inside kernels as well, add `-DCMAKE_CUDA_FLAGS=-G`.
 
 ## Check the build
 
@@ -41,9 +47,16 @@ The first two default to OFF when the library is added to another project.
 ctest --test-dir build --output-on-failure
 ```
 
-The tests take about a second. They compare time-to-reach maps with closed-form
-answers and check the Air3D tube against the value verified against
-hj_reachability.
+The tests take a few seconds. They compare the solvers with closed-form answers
+wherever one exists, and check the Air3D tube against the value verified against
+hj_reachability. On a machine without a GPU, run the tests of the host code only:
+
+```bash
+ctest --test-dir build -L host --output-on-failure
+```
+
+"no kernel image is available for execution on the device" means the library was
+built for another GPU: set `CMAKE_CUDA_ARCHITECTURES` as above.
 
 ## Run the examples
 
@@ -55,14 +68,18 @@ cd build/examples
 ./pursuit_evasion_4d        # 4D pursuit-evasion on a 31^4 grid
 ```
 
-`air3d_brt` prints the number of cells in the tube and the solve time, then
-writes `air3d_V.npy`. `time_to_reach_2d` writes `ttr.npy`. To plot them (needs
-numpy and matplotlib):
+Each prints the number of reached cells, the solve time and a value at one state.
+`air3d_brt` writes `air3d_V.npy` and `time_to_reach_2d` writes `ttr.npy`; both
+explain their arguments with `--help`. To plot the files (needs numpy and
+matplotlib):
 
 ```bash
 python ../../examples/plot_slice.py air3d_V.npy
 python ../../examples/plot_slice.py ttr.npy
 ```
+
+The files do not store the grid, so the script assumes the domain of the example.
+For your own arrays, give the corners with `--lower` and `--upper`.
 
 The examples are short and commented; they are the best starting point for your
 own code.
@@ -84,7 +101,9 @@ hjb::Grid grid = hjb::Grid::create(
     {BoundaryType::Extrapolate, BoundaryType::Extrapolate});
 ```
 
-Use `Periodic` for angles. Grid values are stored row-major (the last dimension
+Use `Periodic` for angles, and `ExtrapolateClamped` instead of `Extrapolate` when
+parts of the domain should stay unreached ([Concepts](concepts.md#grid-and-boundaries)
+explains why). Grid values are stored row-major (the last dimension
 varies fastest); `grid.flatIndex2D(i, j)` and `grid.unflatIndex(flat, idx)`
 convert between flat and multi-indices.
 
@@ -108,11 +127,16 @@ for (int i = 0; i < grid.total_points; ++i) {
 
 ```cpp
 hjb::SolveOptions opts;
-opts.accuracy = hjb::AccuracyLevel::VeryHigh;  // WENO5 + TVD-RK3 (Low: first order, faster)
-opts.precision = hjb::Precision::FP32;         // FP64 for verification-grade results
+opts.accuracy = hjb::AccuracyLevel::VeryHigh;  // WENO5 + TVD-RK3 (default: Low, first order)
+opts.precision = hjb::Precision::FP32;         // FP64, the default, for verification
 opts.tMax = 1.5;                               // horizon
 opts.computeTTR = true;                        // also return time-to-reach
 ```
+
+Always set `accuracy` and `precision`. The defaults are `Low` and `FP64`. `Low` is
+only first-order accurate: it leaves out 3 to 4 % of the reachable cells of 2D
+test problems at 200^2 and 13 to 19 % at 51^2, where `VeryHigh` leaves out less
+than 1 %. `VeryHigh` in FP32 takes about as long as the defaults.
 
 **4. Solve and read the result.**
 
@@ -126,7 +150,21 @@ hjb::SolveResult r = hjb::gpu::solveGPU_Drifter(grid, target, opts, wind_x, wind
 // r.final_data[i] <= 0: cell i can reach the target within tMax.
 // r.ttr[i]: the guaranteed time to reach it (+inf if not within tMax).
 hjb::writeNpy("ttr.npy", r.ttr.data(), {200, 200});
+
+// At a state between the grid points, for example a measured one:
+const std::array<double, hjb::kMaxDim> state{0.3, 0.4};
+const double ttr = hjb::valueAt(grid, r.ttr, state);
+if (std::isfinite(ttr)) {
+    // The fastest way to the target is to steer against the gradient of the TTR.
+    const std::array<double, hjb::kMaxDim> p = hjb::gradientAt(grid, r.ttr, state);
+    std::printf("reached after %.3f, steering along (%.2f, %.2f)\n", ttr, -p[0], -p[1]);
+}
 ```
+
+A solve throws if an argument is unusable (`std::invalid_argument`) or if it fails
+(`hjb::SolveError`); it never returns a partial result. See
+[Errors](using-in-your-project.md#errors) for how to handle this in a control
+loop.
 
 The solvers copy the inputs to the GPU, run the whole horizon there and copy
 the result back; there is no device state to manage between calls. The first
@@ -136,7 +174,9 @@ solve itself, so time the second call when you benchmark.
 ## Next steps
 
 - [Concepts](concepts.md) explains what the value function, the tube and the
-  time-to-reach mean, and the sign conventions.
+  time-to-reach mean, the sign conventions, and the limits of the method:
+  obstacles, boundaries and accuracy.
 - [Solvers](solvers.md) gives the dynamics and options of each solver.
 - [Using RealtimeHJB in your project](using-in-your-project.md) shows how to
-  link the library from another CMake project.
+  link the library from another CMake project, and covers errors, threads and
+  memory.

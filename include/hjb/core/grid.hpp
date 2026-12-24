@@ -20,12 +20,18 @@ struct Grid {
     std::array<BoundaryType, kMaxDim> bdry{}; ///< Boundary type per dim
     int total_points = 0;                     ///< Product of N[0..dim-1]
 
-    /// Coordinate arrays: xs[d] has total_points entries
+    /// Coordinate of every point: xs[d][i] == coord(d, idx[d]) for the
+    /// multi-index idx of point i.
+    ///
+    /// xs takes 8 * dim * total_points bytes: 25 MB for 101^3 points, 216 MB for
+    /// 51^4. Copying a Grid copies it, so pass grids by reference. The library
+    /// itself only uses coord(); a program that does not read xs can release
+    /// the memory with `grid.xs = {}`.
     std::vector<std::vector<double>> xs;
 
     /// Create a grid. Throws std::invalid_argument unless 1 <= dim <= 4 and,
-    /// in every dimension, min < max (both finite) and N >= 2, with at most
-    /// 2^31 - 1 points in total.
+    /// in every dimension, min < max (both finite), N >= 2 and the points are
+    /// distinct in double precision, with at most 2^31 - 1 points in total.
     static Grid create(int dim,
                        const std::array<double, kMaxDim>& gmin,
                        const std::array<double, kMaxDim>& gmax,

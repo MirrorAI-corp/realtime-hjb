@@ -3,9 +3,12 @@
 
 #include "hjb/core/grid.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace hjb {
 
@@ -35,7 +38,6 @@ Grid Grid::create(int dim,
     g.N = gN;
     g.bdry = gbdry;
 
-    g.total_points = 1;
     for (int d = 0; d < dim; d++) {
         // Periodic dims tile the domain with `gN[d]` cells of equal width:
         // grid points lie at gmin + i*dx for i=0..gN-1; gmax is identified
@@ -46,22 +48,30 @@ Grid Grid::create(int dim,
         } else {
             g.dx[d] = (gmax[d] - gmin[d]) / (gN[d] - 1);
         }
-        g.total_points *= gN[d];
+        const double magnitude = std::max(std::fabs(gmin[d]), std::fabs(gmax[d]));
+        if (!(g.dx[d] > 4 * std::numeric_limits<double>::epsilon() * magnitude) ||
+            !std::isfinite(g.coord(d, gN[d] - 1)))
+            throw std::invalid_argument("Grid::create: the points between min and max are not distinct finite "
+                                        "numbers in double precision");
     }
+    g.total_points = static_cast<int>(total);
 
-    // Build coordinate arrays
+    // Coordinate arrays: xs[d] repeats a block in which each coordinate of
+    // dimension d fills `run` consecutive entries.
     g.xs.resize(dim);
-    for (int d = 0; d < dim; d++) {
-        g.xs[d].resize(g.total_points);
-    }
-
-    // Fill coordinate arrays using unflatIndex
-    for (int flat = 0; flat < g.total_points; flat++) {
-        int idx[kMaxDim];
-        g.unflatIndex(flat, idx);
-        for (int d = 0; d < dim; d++) {
-            g.xs[d][flat] = gmin[d] + idx[d] * g.dx[d];
+    std::size_t run = 1;
+    for (int d = dim - 1; d >= 0; d--) {
+        std::vector<double> block;
+        block.reserve(run * gN[d]);
+        for (int i = 0; i < gN[d]; i++) block.insert(block.end(), run, g.coord(d, i));
+        run = block.size();
+        if (d == 0) {
+            g.xs[d] = std::move(block);
+            break;
         }
+        g.xs[d].reserve(total);
+        for (long long n = 0; n < total; n += static_cast<long long>(run))
+            g.xs[d].insert(g.xs[d].end(), block.begin(), block.end());
     }
 
     return g;

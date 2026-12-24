@@ -9,14 +9,13 @@
 
 namespace hjb {
 
-/// Host/device array with N-D indexing via a Grid
+/// Host array with one double per grid point, in the order of Grid::flatIndex
 class ArrayND {
 public:
     ArrayND() = default;
     explicit ArrayND(int size);
     explicit ArrayND(const Grid& grid);
 
-    /// Access host data
     double& operator[](int i) { return host_data_[i]; }
     double  operator[](int i) const { return host_data_[i]; }
 
@@ -25,7 +24,7 @@ public:
 
     int size() const { return static_cast<int>(host_data_.size()); }
 
-    /// Resize (host only)
+    /// Resize. New entries are set to val, existing ones are kept.
     void resize(int n, double val = 0.0);
 
     /// Fill with a value
@@ -37,31 +36,8 @@ public:
     std::vector<double>& hostVec() { return host_data_; }
     const std::vector<double>& hostVec() const { return host_data_; }
 
-#ifdef HJB_USE_CUDA
-    /// Allocate device memory
-    void allocateDevice();
-
-    /// Copy host -> device
-    void toDevice();
-
-    /// Copy device -> host
-    void toHost();
-
-    /// Free device memory
-    void freeDevice();
-
-    /// Raw device pointer
-    double* devicePtr() { return device_data_; }
-    const double* devicePtr() const { return device_data_; }
-#endif
-
 private:
     std::vector<double> host_data_;
-
-#ifdef HJB_USE_CUDA
-    double* device_data_ = nullptr;
-    int device_size_ = 0;
-#endif
 };
 
 } // namespace hjb

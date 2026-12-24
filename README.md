@@ -81,26 +81,32 @@ solution it returns:
 relative positions from which a head-on intruder can force a collision within
 2 s. Middle: time to reach a target with the wind blowing to the right; starting
 upwind is faster. Right: six drones in a 20 km gusty wind field, each colour the
-area that drone reaches first. Times are on an RTX 4000 Ada in FP32.</sub>
+area that drone reaches first. Times are for one solve on an RTX 4000 Ada: left
+and middle with WENO5 in FP32, right with the first-order scheme in FP64.</sub>
 
 ## How it works
 
 It uses the standard level-set scheme of Mitchell's ToolboxLS and the JAX
 library [hj_reachability](https://github.com/StanfordASL/hj_reachability):
-fifth-order WENO in space, third-order TVD Runge-Kutta in time and
-Lax-Friedrichs dissipation. Results agree with hj_reachability to within the
-discretization error (see [docs/performance.md](docs/performance.md)). The
-solver design and its evaluation are described in
-[arXiv:2611.04096](https://arxiv.org/abs/2611.04096).
+fifth-order WENO in space, third-order TVD Runge-Kutta in time and a
+Lax-Friedrichs flux (Godunov in the 4D solver). A faster first-order scheme is
+available, and is the default, for two of the 2D solvers. Results agree with
+hj_reachability to within the discretization error (see
+[docs/performance.md](docs/performance.md)). The solver design and its
+evaluation are described in
+[arXiv:2611.04096](https://arxiv.org/abs/2611.04096), which reports on version
+0.1.2.
 
 | Problem | Grid | Time on an RTX 4000 Ada (FP32) |
 |---|---|---|
-| Air3D collision avoidance (3D) | 51 x 51 x 51 | 8.9 ms |
-| Air3D collision avoidance (3D) | 101 x 101 x 101 | 102 ms |
-| Vehicle in a wind field, time-to-reach (2D) | 200 x 200 | 6.8 to 13.6 ms |
-| Pursuit-evasion (4D) | 31^4 | 16.4 ms |
+| Air3D collision avoidance (3D) | 51 x 51 x 51 | 5.9 ms |
+| Air3D collision avoidance (3D) | 101 x 101 x 101 | 71 ms |
+| Vehicle in a wind field (2D) | 200 x 200 | 3.8 to 8.9 ms |
+| Pursuit-evasion (4D) | 31^4 | 14.5 ms |
 
-These are 6 to 18 times faster than hj_reachability on the same GPU.
+These are medians for the development version after 0.1.2, measured on
+2026-12-22. They are 9 to 23 times faster than the hj_reachability times
+published with 0.1.2, on the same GPU.
 
 ## Solvers
 
@@ -117,6 +123,11 @@ target, and options (horizon, scheme order, FP32 or FP64). It returns the value
 function at the horizon and, optionally, the time-to-reach of every cell. The
 drifter solver can also split the reachable region between several agents (a
 capture-basin Voronoi partition) in one solve.
+
+`hjb::valueAt` and `hjb::gradientAt` read a result at a continuous state, such as
+the measured state of a vehicle. A solve that fails, or gets arguments it cannot
+use, throws an exception instead of returning a result. Solves can run from
+several host threads at once.
 
 ## Quick start
 
@@ -139,6 +150,8 @@ for RTX 40 series and RTX Ada, `86-real` for RTX 30, `90-real` for H100,
 
 ```cpp
 #include <hjb/hjb.hpp>
+#include <cmath>
+#include <cstdio>
 
 int main() {
     using hjb::BoundaryType;
@@ -154,13 +167,21 @@ int main() {
     opts.precision = hjb::Precision::FP32;
     opts.tMax = 2.0;                                // horizon, seconds
 
-    hjb::SolveResult r = hjb::gpu::solveGPU_Air3D(grid, v0, opts, 5.0, 5.0, 1.0);
+    hjb::SolveResult r = hjb::gpu::solveGPU_Air3D(
+        grid, v0, opts, /*v_a, evader:*/ 5.0, /*v_b, pursuer:*/ 5.0, /*omega_max:*/ 1.0);
+
     // r.final_data <= 0 marks every state from which a collision can be forced
-    // within 2 s.
+    // within 2 s. Here the pursuer is 12 m ahead, 6 m to the left and oncoming.
+    // Half a cell (0.4 m) is a margin for the grid error.
+    const double V = hjb::valueAt(grid, r.final_data, {12.0, 6.0, M_PI});
+    std::printf("V = %.2f m: %s\n", V, V <= 0.4 ? "evade now" : "safe for 2 s");
 }
 ```
 
 ## Prebuilt libraries and container image
+
+The latest release is 0.1.2. It does not have the changes listed under
+"Unreleased" in [CHANGELOG.md](CHANGELOG.md), some of which correct results.
 
 Each [release](https://github.com/MirrorAI-corp/realtime-hjb/releases) has the
 static library, headers and CMake config for Linux x86_64 (CUDA 12 and 13) and
@@ -186,11 +207,14 @@ there and pass `--user` so the files belong to you rather than root.
 
 ## Documentation
 
+These pages describe the `main` branch. For a release, read them at its tag.
+
 - [Getting started](docs/getting-started.md): build, run the examples, write your first solve.
-- [Concepts](docs/concepts.md): value functions, reachable tubes, time-to-reach and sign conventions.
+- [Concepts](docs/concepts.md): value functions, reachable tubes, time-to-reach, sign conventions, obstacles, boundaries and accuracy. Read it before you rely on a result.
 - [Solvers](docs/solvers.md): dynamics, Hamiltonian, parameters and options for each solver.
-- [Using RealtimeHJB in your project](docs/using-in-your-project.md): CMake `find_package`, `add_subdirectory` and `FetchContent`.
+- [Using RealtimeHJB in your project](docs/using-in-your-project.md): CMake `find_package`, `add_subdirectory` and `FetchContent`; errors, threads and memory.
 - [Performance](docs/performance.md): timings, FP32 versus FP64, comparison with hj_reachability.
+- [Changelog](CHANGELOG.md): what changed, and which results move.
 
 ## Repository layout
 
@@ -198,7 +222,8 @@ there and pass `--user` so the files belong to you rather than root.
 |---|---|
 | `include/hjb/`, `src/` | the library |
 | `examples/` | small programs that each solve one problem, plus a closed-loop wildfire-fleet simulation |
-| `tests/` | regression and analytic tests (`ctest`) |
+| `tests/` | tests of the solvers against closed-form solutions, and of the host code (`ctest`) |
+| `benchmarks/` | the timing program behind the performance tables |
 | `fuzz/` | libFuzzer targets for the host-side code, run by ClusterFuzzLite |
 
 ## Citing

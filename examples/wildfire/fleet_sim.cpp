@@ -85,41 +85,35 @@ struct Fire {
 };
 
 // --------------------------------------------------------------------------
-// Time-varying non-uniform wind field
-//
-// Background wind direction rotates slowly over 240 s (synoptic shift).
-// A plume rotor of variable strength oscillates in the south; the
-// rotor's center walks slowly NE as the fire complex evolves.
+// Time-varying, non-uniform wind field: a background wind that turns slowly,
+// plus a rotor (a fire plume pulling air in) that grows, shrinks and drifts
+// north-east across the domain.
 // --------------------------------------------------------------------------
 static void buildWindField(double t, hjb::ArrayND& fx, hjb::ArrayND& fy,
                             const hjb::Grid& g) {
     const double Lx = g.max[0] - g.min[0];
     const double Ly = g.max[1] - g.min[1];
 
-    // Synoptic wind direction rotates slowly over the 15-min sim:
-    // from NE (-45 deg) to NW (-105 deg), i.e., a 60-deg shift in 15 min
-    // (4 deg/min). That is gentle, on the slow end of realistic
-    // synoptic-front passage timescales.
+    // The background wind blows towards the north-east at t = 0 and turns by
+    // 60 degrees, to north-north-west, over the 15 minutes (4 degrees per
+    // minute, slow for a passing weather front).
     double s = t / T_SIM;
     s = std::clamp(s, 0.0, 1.0);
     double theta = (-45.0 + 60.0 * s) * M_PI / 180.0;
-    // Background ~12 m/s (~27 mph), within the documented
-    // "active fire spread" range (8.3 to 27.7 m/s).  Strong enough that
-    // ratio to 20 m/s cruise is 0.6, producing visibly anisotropic
-    // basins everywhere, but drones still beat the wind in calm phases.
+    // Background speed 12 m/s, within the range for active fire spread (8.3 to
+    // 27.7 m/s). That is 0.6 of the drones' 20 m/s airspeed: the basins become
+    // clearly lopsided, but a drone can still fly against the wind.
     double Vbg = 12.0;
     double bgx = -Vbg * std::sin(theta);
     double bgy =  Vbg * std::cos(theta);
 
-    // Rotor: counter-clockwise, center walks slowly SE -> NE over the
-    // full 15-min sim.  Tangential speed: base ~10 m/s, a sustained
-    // Santa-Ana gust pulse around t=500 s (std=80 s wide) adds up to
-    // +30 m/s peak (peak tangential ≈ 40 m/s = 90 mph, the documented
-    // extreme-gust regime), plus a long slow oscillation ±6 m/s on a
-    // 4-minute period.  Combined with 12 m/s background, peak wind
-    // during the gust reaches ~50 m/s in the rotor core, well above
-    // the 20 m/s drone cruise, so the windward side of the rotor
-    // becomes outright unreachable in the 2-min dispatch window.
+    // Rotor: counter-clockwise, its center moves from the south-west to right
+    // of the middle in the 15 minutes. The wind it adds peaks at the radius R0
+    // with exp(-0.5) * Omega, about 0.61 Omega. Omega is 10 m/s, swings by
+    // +-6 m/s with a period of 4 minutes and gets a gust of +30 m/s around
+    // t = 500 s, when the rotor adds up to 26 m/s and the total wind reaches
+    // 38 m/s, almost twice the drones' airspeed. Parts of the domain are then
+    // out of reach within the 10-minute horizon.
     double cx = g.min[0] + 0.30 * Lx + 0.40 * Lx * s;
     double cy = g.min[1] + 0.15 * Ly + 0.40 * Ly * s;
     double R0 = 0.22 * std::max(Lx, Ly);
@@ -244,11 +238,10 @@ static void advanceDrone(Drone& d, double dt, const hjb::Grid& g,
 }
 
 // --------------------------------------------------------------------------
-// 3x3 majority filter on labels.  Smooths out 1-cell stripe artifacts
-// along Voronoi bisectors that arise from monotone-upwind label
-// propagation under FP-noise at the bisector.  Preserves the
-// 0xFF "unreachable" marker exactly (only neighbors with the same
-// label vote; unreachable cells stay unreachable).
+// 3x3 majority filter on labels, for the saved frames only. Close to the
+// border between two drones, where both need nearly the same time, single cells
+// can go to either; the filter removes such specks. Cells without a label keep
+// none and do not vote.
 // --------------------------------------------------------------------------
 static std::vector<std::uint16_t> smoothLabels3x3(
         const std::vector<std::uint16_t>& in, int Nx, int Ny) {
@@ -307,7 +300,7 @@ static std::vector<std::uint16_t> smoothLabels3x3(
 //
 //   header:
 //     uint32 magic   = 0x57464C54 ("WFLT")
-//     uint32 version = 1
+//     uint32 version = 2
 //     int32  Nx, Ny
 //     int32  K_drones, K_fires
 //     float64 t
@@ -324,7 +317,7 @@ static void writeFrame(const fs::path& path, double t,
                        const std::vector<Drone>& drones,
                        const std::vector<Fire>& fires) {
     std::ofstream of(path, std::ios::binary);
-    std::uint32_t magic = 0x57464C54u, version = 2u;  // version 2: drones carry predicted_arrival_t
+    std::uint32_t magic = 0x57464C54u, version = 2u;
     std::int32_t  iNx = Nx, iNy = Ny;
     std::int32_t  K = int(drones.size()), F = int(fires.size());
     of.write(reinterpret_cast<const char*>(&magic),   4);
@@ -435,10 +428,10 @@ int main(int argc, char** argv) {
     }
 
     // Two wind fields: `fx, fy` is the PHYSICAL wind (for saving + viz +
-    // drone integration). `fx_solver, fy_solver` is the negated copy
-    // passed to the solver.  The drifter Hamiltonian solves a Mitchell
-    // backward-reach problem; to recover forward TTR semantics (drone at
-    // p reaches cell x fastest, basin extends DOWNWIND) we pass -wind.
+    // drone integration). `fx_solver, fy_solver` is the negated copy passed to
+    // the solver. The solver computes the time from each cell to the initial
+    // set; with -wind it is the time from the drones to each cell, so the
+    // basins extend downwind.
     hjb::ArrayND fx(grid), fy(grid), phi(grid);
     hjb::ArrayND fx_solver(grid), fy_solver(grid);
     std::vector<std::uint16_t> init_labels;
@@ -486,14 +479,14 @@ int main(int argc, char** argv) {
 
         // 1) Wind field (physical).
         buildWindField(t, fx, fy, grid);
-        // Solver consumes -wind to recover forward TTR semantics.
+        // Negated: times from the drones, not to them.
         const int np_local = grid.total_points;
         for (int i = 0; i < np_local; ++i) {
             fx_solver[i] = -fx[i];
             fy_solver[i] = -fy[i];
         }
 
-        // 2) Combined TTR + Voronoi solve (label propagation enabled).
+        // 2) Combined TTR + Voronoi solve with labels.
         buildInitialFromDrones(drones, DISC_R_M, grid, phi, init_labels);
         opts.initial_labels = init_labels;
         auto ts = Clock::now();
@@ -518,8 +511,7 @@ int main(int argc, char** argv) {
         //
         // If the cell IS covered but the owner is currently busy with
         // another fire, also leave it pending and wait for the owner to
-        // free up rather than dispatching a drone whose 2-min basin
-        // doesn't actually reach this cell.
+        // free up rather than dispatching a drone that needs longer.
         for (size_t f = 0; f < fires.size(); ++f) {
             auto& fire = fires[f];
             if (fire.state != FireState::PENDING) continue;

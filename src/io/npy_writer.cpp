@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <fstream>
+#include <ios>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -13,11 +15,15 @@ namespace hjb {
 void writeNpy(const std::string& path,
               const double* data,
               const std::vector<int>& shape) {
+    const std::size_t largest = static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(double);
     std::size_t total = 1;
     for (int d : shape) {
         if (d < 0) throw std::invalid_argument("writeNpy: negative dimension in shape");
+        if (d > 0 && total > largest / static_cast<std::size_t>(d))
+            throw std::invalid_argument("writeNpy: the shape is too large for a file");
         total *= static_cast<std::size_t>(d);
     }
+    if (total > 0 && !data) throw std::invalid_argument("writeNpy: data is null");
 
     std::ostringstream shape_str;
     shape_str << "(";
@@ -51,6 +57,7 @@ void writeNpy(const std::string& path,
 
     f.write(reinterpret_cast<const char*>(data),
             static_cast<std::streamsize>(sizeof(double) * total));
+    f.close();   // flushes, so that a full disk is noticed for small files too
     if (!f) throw std::runtime_error("writeNpy: write failed for " + path);
 }
 

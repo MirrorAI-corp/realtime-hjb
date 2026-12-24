@@ -9,3 +9,21 @@ endforeach()
 # Larger example: closed-loop wildfire response with a fleet of drones
 # (fleet_sim) and capture-basin Voronoi partitioning (wildfire_voronoi).
 add_subdirectory(wildfire)
+
+# Argument handling. These runs end before the first solve, so they need no GPU.
+if(HJB_BUILD_TESTS)
+    function(add_argument_test name status output program)
+        add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:${program}>;${ARGN}"
+                 -DSTATUS=${status} -DOUTPUT=${output} -P ${PROJECT_SOURCE_DIR}/cmake/check_program.cmake)
+        set_tests_properties(${name} PROPERTIES LABELS host)
+    endfunction()
+    foreach(ex air3d_brt time_to_reach_2d)
+        add_argument_test(${ex}_help 0 "Usage: ${ex}" ${ex} --help)
+        add_argument_test(${ex}_not_a_number 1 "N must be" ${ex} fp64)
+        add_argument_test(${ex}_too_small 1 "N must be" ${ex} 1)
+        add_argument_test(${ex}_trailing_text 1 "N must be" ${ex} 51x)
+    endforeach()
+    add_argument_test(air3d_brt_misspelled_precision 1 "unexpected argument 'FP64'" air3d_brt 51 FP64)
+    add_argument_test(air3d_brt_too_many_points 1 "2.31 - 1 grid points" air3d_brt 2000)
+    add_argument_test(time_to_reach_2d_extra_argument 1 "unexpected argument" time_to_reach_2d 51 fp32)
+endif()
