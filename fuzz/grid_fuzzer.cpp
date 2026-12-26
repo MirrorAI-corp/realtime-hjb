@@ -272,7 +272,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         lo[d] = anyDouble(in);
         hi[d] = in.ConsumeBool() ? lo[d] + in.ConsumeFloatingPointInRange<double>(0.0, 100.0)
                                  : in.ConsumeFloatingPoint<double>();
-        n[d] = in.ConsumeBool() ? in.ConsumeIntegralInRange<int>(-2, 40)
+        n[d] = in.ConsumeBool() ? in.ConsumeIntegralInRange<int>(-2, dim > 4 ? 5 : 40)
                                 : in.ConsumeIntegral<int>();
         bdry[d] = in.PickValueInArray({hjb::BoundaryType::Extrapolate, hjb::BoundaryType::Periodic,
                                        hjb::BoundaryType::ExtrapolateClamped});
@@ -298,7 +298,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         g.unflatIndex(f, idx);
         for (int d = 0; d < dim; ++d) {
             require(idx[d] >= 0 && idx[d] < g.N[d]);
-            require(g.xs[d][f] == g.coord(d, idx[d]));
+            require(dim > 4 ? g.xs.empty() : g.xs[d][f] == g.coord(d, idx[d]));
             if (idx[d] > 0) require(g.coord(d, idx[d]) > g.coord(d, idx[d] - 1));
         }
         require(g.flatIndex(idx) == f);

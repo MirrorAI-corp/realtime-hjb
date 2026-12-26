@@ -14,8 +14,9 @@ namespace hjb {
 ///
 /// Every solver throws std::invalid_argument for arguments it cannot use
 /// (wrong sizes, non-finite numbers, options it does not support) and
-/// SolveError or CudaError for failures during the solve. All device memory is
-/// released before the exception leaves the solver, so the caller can retry.
+/// SolveError or CudaError for failures during the solve. The functions of
+/// solver_gpu*.hpp release all device memory before the exception leaves them. A
+/// Solver keeps its memory until it is destroyed. Both can be used again.
 ///
 /// A solve clears an error that is pending in the calling thread's
 /// cudaGetLastError(), so check your own CUDA launches before you call a

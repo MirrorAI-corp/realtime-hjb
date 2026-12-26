@@ -4,7 +4,7 @@
 # Builds the library, examples and tests with CUDA 12 and 13 on x86_64 and
 # arm64, runs the tests that need no GPU, then builds a small program against
 # the installed package. GitHub-hosted runners have no GPU, so the solver tests
-# are built but not run.
+# and the code of the documentation are built but not run.
 name: CI
 
 on:
@@ -24,6 +24,7 @@ jobs:
   build:
     name: CUDA ${{ matrix.cuda }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     container: nvidia/cuda:${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -46,7 +47,7 @@ jobs:
             gpus: 110-real
     steps:
       - name: Install build tools
-        run: apt-get update && apt-get install -y --no-install-recommends cmake git
+        run: apt-get update && apt-get install -y --no-install-recommends cmake git python3
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,18 +59,20 @@ jobs:
       - name: Build
         run: cmake --build build -j "$(nproc)"
 
-      # Grid, shapes, queries, file output, argument checks and the examples'
-      # command lines. None of them makes a CUDA call.
+      # Everything that needs no GPU, also solves on the CPU, which take most
+      # of the time: about seven minutes on four fast cores. None of the tests
+      # makes a CUDA call.
       - name: Test the host code
         run: ctest --test-dir build -L host --no-tests=error --output-on-failure
 
       - name: Install
         run: cmake --install build
 
-      - name: Build a consumer with find_package
+      - name: Build a consumer with find_package, and solve with it on the CPU
         run: |
           cmake -S tests/consumer -B build-consumer -DCMAKE_PREFIX_PATH="$PWD/install"
           cmake --build build-consumer -j "$(nproc)"
+          ./build-consumer/consumer --host
 
       # The consumer project checks that its build type stays as it was. The
       # library is not built here, so an install rule of its own would fail.

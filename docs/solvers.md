@@ -1,12 +1,68 @@
 # Solvers
 
-All solvers are in namespace `hjb::gpu`, take `(grid, initial_data, opts, ...)`
-and return a `SolveResult`. The Hamiltonians below use the sign convention of
-[Concepts](concepts.md): V evolves as dV/dt = H(x, grad V) in time-to-go, with
-H = min or max over the inputs of grad V . f. p is grad V.
+There are two ways to state a problem: as formulas for `hjb::Solver`, or as arrays for
+one of five functions with fixed systems. This page says which to use and then describes
+the five functions. [Your own system](systems.md) describes `hjb::Solver`.
 
-Options every solver reads: `tMax`, `factorCFL`, `computeTTR`,
-`restrictUpdate`. The table lists the others.
+## Which one to use
+
+Use `hjb::Solver` unless one of the reasons in the right column holds.
+
+| | `hjb::Solver` | The five functions |
+|---|---|---|
+| Systems | any with 1 to 6 states whose rates are linear in the inputs | [the five below](#solvegpu_holonomicl2) |
+| Questions | reach, avoid, stay, worst | reach; Air3D: avoid |
+| Input | formulas, and tables on any grid | arrays with one value per grid point |
+| Data that change over time | yes | no |
+| Fewer states | `reduce()`, `decompose()` | by hand |
+| Answer | verdicts with a margin, best inputs, safety filter, audit | arrays of V and of the time to reach, read with `hjb/query.hpp` |
+| Which of several agents arrives first | one solve per agent | **one solve for all**: `initial_labels` of the drifter |
+| At run time | needs NVIDIA's compiler libnvrtc or a saved kernel, and 0.2 to 0.7 s once per problem | **needs nothing else** |
+| Defaults | WENO5 in FP32 | first order (where there is a choice) in FP64 |
+| Speed | the same: whole calls -7 to +4 % on a Jetson AGX Thor, see [Performance](performance.md#systems-of-formulas) | |
+
+The two do not return the same number in every cell, because their rules for a
+[tube](concepts.md#tubes-and-sets) differ. For Air3D at 51^3, the function finds 11197
+cells and the same system as formulas 11175; on grids two and four times finer, 11181 of
+these grid points are inside.
+
+This is Air3D as formulas:
+
+<!-- cpp -->
+```cpp
+#include <hjb/hjb.hpp>
+
+const double v_a = 5, v_b = 5, omega_max = 1;
+hjb::Model m;
+const hjb::Expr x = m.state("x"), y = m.state("y"), psi = m.angle("psi");
+const hjb::Expr omega_e = m.control("omega_e", hjb::Interval{-omega_max, omega_max});
+const hjb::Expr omega_p = m.disturbance("omega_p", hjb::Interval{-omega_max, omega_max});
+m.rate(x, -v_a + v_b * cos(psi) + omega_e * y);
+m.rate(y, v_b * sin(psi) - omega_e * x);
+m.rate(psi, omega_p - omega_e);
+
+hjb::Solver solver(avoid(m, hypot(x, y) - 5), hjb::gridFor(m, {{-20, 20, 51}, {-20, 20, 51}, {0, 2 * M_PI, 51}}));
+const auto answer = solver.solve(2.0);
+const bool safe = answer->verdict({12.0, 4.0, M_PI}) == hjb::Verdict::Guaranteed;   // false
+```
+<!-- cpp more
+int cells = 0;
+for (const double v : answer->values().hostVec()) cells += v <= 0;
+check(!safe && std::abs(cells - 11175) <= 2);
+-->
+
+If you do not want to derive relative states as here, state both vehicles and let
+[`reduce()`](reductions.md) find them.
+
+## The five functions
+
+All five are in namespace `hjb::gpu`, take `(grid, initial_data, opts, ...)` and
+return a `SolveResult`. The Hamiltonians below use the sign convention of
+[Concepts](concepts.md): V evolves as dV/dt = H(x, grad V) in time-to-go, with H = min
+or max over the inputs of grad V . f. p is grad V.
+
+Options every function reads: `tMax`, `factorCFL`, `computeTTR`, `restrictUpdate`.
+The table lists the others.
 
 | Solver | Scheme | Precision | Other options |
 |---|---|---|---|
@@ -25,7 +81,7 @@ Every axis takes `Extrapolate`, `ExtrapolateClamped` or `Periodic`, with two
 exceptions: the velocity of the double integrator cannot be periodic, and the
 heading of Air3D must be.
 
-A solver throws `std::invalid_argument`, before any GPU work, for
+A function throws `std::invalid_argument`, before any GPU work, for
 
 - a grid of the wrong dimension or one not made by `Grid::create`;
 - an array of the wrong length: `initial_data`, the flow fields, and any optional
@@ -45,7 +101,7 @@ describes the errors during a solve.
 
 ## solveGPU_HolonomicL2
 
-```cpp
+```c++
 SolveResult solveGPU_HolonomicL2(const Grid& grid, const ArrayND& initial_data,
                                  const SolveOptions& opts, double inputBound);
 ```
@@ -60,7 +116,7 @@ A point that moves in any direction at speed up to `inputBound` (2D).
 
 ## solveGPU_DoubleIntegrator2D
 
-```cpp
+```c++
 SolveResult solveGPU_DoubleIntegrator2D(const Grid& grid, const ArrayND& initial_data,
                                         const SolveOptions& opts, double inputBound);
 ```
@@ -78,7 +134,7 @@ velocity.
 
 ## solveGPU_Drifter
 
-```cpp
+```c++
 SolveResult solveGPU_Drifter(const Grid& grid, const ArrayND& initial_data,
                              const SolveOptions& opts,
                              const ArrayND& flow_x, const ArrayND& flow_y,
@@ -112,7 +168,7 @@ disturbance (2D). `flow_x` and `flow_y` give the flow at every cell.
 
 ## solveGPU_Air3D
 
-```cpp
+```c++
 SolveResult solveGPU_Air3D(const Grid& grid, const ArrayND& initial_data,
                            const SolveOptions& opts,
                            double v_a, double v_b, double omega_max);
@@ -146,7 +202,7 @@ Anything else is rejected.
 
 ## solveGPU_PursuitEvasion4D
 
-```cpp
+```c++
 SolveResult solveGPU_PursuitEvasion4D(const Grid& grid, const ArrayND& initial_data,
                                       const SolveOptions& opts,
                                       double v_ego, double v_obs,
@@ -193,10 +249,12 @@ agent is the pursuer (control, speed up to v_ego); the other agent evades
   in FP32 or 320 MiB in FP64, of which the CUDA context takes 160 MiB.
   `computeTTR` adds 52 MiB and `wall_mask` 8 MiB.
 
-## Writing a new solver
+## Adding a function to the library
 
-A new system needs its Hamiltonian H(x, p) and, for each dimension, a bound on
-|dH/dp_i| for the dissipation and the time step. The parts all solvers share are
+A new system does not need this: write it as [formulas](systems.md), which are as fast.
+A fixed function in the library needs its Hamiltonian H(x, p) and, for each dimension, a
+bound on
+|dH/dp_i| for the dissipation and the time step. The parts that all functions share are
 in `src/detail/`:
 
 - `validate.hpp`: `Validator` checks the arguments. `problem()` covers the grid,
@@ -207,28 +265,30 @@ in `src/detail/`:
   needs. Upload its
   `initialData()` and `values()`, pass its `height()` to `initState()` and call its
   `restore()` after `downloadValue()`.
-- `runtime.cuh`: `Session` owns the stream and the device memory of one solve.
-  `upload()`, `alloc()` and `download()` move arrays, `initState()` applies the
-  constraints to V0 and starts the TTR, and `downloadValue()` throws if V is not
-  finite. `integrate()` runs the time loop and checks the kernel launches of
-  every step.
-- `weno5.cuh`: `weno5_axis_cj()` returns the derivative along one axis as the
-  average dc of its left and right value and half their difference hj.
-  `rk3_stage_write()` combines a Runge-Kutta stage and, in the last one, applies
-  the tube restriction and the constraints and records the TTR.
+- `session.hpp`, `runtime.cuh`: `Session` owns the stream and the device memory of
+  one solve. `upload()`, `alloc()` and `download()` move arrays, `initState()`
+  applies the constraints to V0 and starts the TTR, and `downloadValue()` throws if V
+  is not finite.
+- `stage.hpp`: one Runge-Kutta stage at one grid cell, for grids of 1 to 6 dimensions.
+  Along every axis it takes the average dc of the left and the right derivative and half
+  their difference hj, and it asks your system for dV/dt. Its first comment shows what a
+  system looks like. It does not depend on CUDA, so `host_loop.hpp` can run a system on
+  the CPU in a test, if it also has the two flags and `target()` from that comment.
+- `engine.cuh`: `timeLoop()` runs the stages on the GPU and checks the kernel launches
+  of every step. The rates may change over time, the obstacle and the target may not.
 
-The kernel of one stage then evaluates
+The function `rhs()` of a system returns
 
 dV/dt = H(x, dc) + sum over i of alpha_i hj_i, with alpha_i >= |dH/dp_i|,
 
-which is the Lax-Friedrichs flux. `double_integrator_stage_kernel` in
-`src/solver_gpu.cu` is the shortest complete example, `src/solver_gpu_3d.cu`
-adds FP32, and `src/solver_gpu_4d.cu` shows a Godunov flux.
+which is the Lax-Friedrichs flux. `DoubleIntegrator` in `src/solver_gpu.cu` is the
+shortest complete example, `src/solver_gpu_3d.cu` adds FP32, and
+`src/solver_gpu_4d.cu` shows a Godunov flux.
 
 Three rules keep a failed solve from looking like a result:
 
 - Launch every kernel on `session.stream()` and call `session.launched()` after
-  launches outside `integrate()`.
+  launches outside `timeLoop()`.
 - Do not pass V through `fmin` or `fmax` in a kernel. They drop NaN, and a cell
   that failed would read as "not reached". Use comparisons.
 - Test against a closed-form solution. `tests/test_solver_2d.cpp` has examples and

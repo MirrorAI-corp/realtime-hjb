@@ -136,7 +136,8 @@ ObstacleTerm::ObstacleTerm(const Grid& grid, const ArrayND& initial_data, const 
     }
     double largest = 0.0;
     for (std::size_t i = 0; i < obstacle_.size(); ++i)
-        if (!(obstacle_[i] > 0.0)) largest = std::max(largest, std::fabs(std::max(initialValue(i), values()[i])));
+        if (obstacle_[i] > 0.0) blocks_ = true;
+        else largest = std::max(largest, std::fabs(std::max(initialValue(i), values()[i])));
     if (largest > 0.0) height_ = largest;
 }
 

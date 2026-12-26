@@ -1,0 +1,18 @@
+// Generated from HJB_RTC_HEADERS in CMakeLists.txt.
+
+#pragma once
+
+namespace hjb {
+namespace rtc {
+
+struct DeviceHeader {
+    const char* name;
+    const char* text;
+};
+
+/// The headers that a program compiled at run time can include.
+constexpr DeviceHeader kDeviceHeaders[] = {
+@HJB_RTC_HEADER_STRINGS@};
+
+} // namespace rtc
+} // namespace hjb

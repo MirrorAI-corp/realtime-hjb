@@ -435,6 +435,41 @@ HJB_TEST(drifter_cluttered_map) {
     }
 }
 
+// Nobody gets into a closed room that stands at an angle. WENO5 lowers a V that is flat in the
+// room a little at every corner, and after a few crossings the whole room would count as reached.
+HJB_TEST(drifter_closed_rooms_stay_closed) {
+    const Grid g = square(61, 30);   // one unit is one cell
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> U(0, 1);
+    for (double wall : {1.5, 2.0, 4.0, 8.0}) {
+        int leaks = 0;
+        for (int k = 0; k < 24; ++k) {
+            const double angle = U(rng) * M_PI / 2, c = std::cos(angle), s = std::sin(angle), x0 = U(rng), y0 = U(rng);
+            const double a = 4 + 5 * U(rng), b = 4 + 5 * U(rng), wind = k % 2 ? 0.7 : 0, to = 2 * M_PI * U(rng);
+            ArrayND room(g), v0(g);   // room: negative inside
+            std::vector<double> walls(g.total_points);
+            forEachPoint(g, [&](int i, const double* x) {
+                const double u = (x[0] - x0) * c + (x[1] - y0) * s, w = (x[1] - y0) * c - (x[0] - x0) * s;
+                room[i] = std::max(std::fabs(u) - a, std::fabs(w) - b);
+                walls[i] = std::min(room[i], wall - room[i]);
+                v0[i] = wall + 3 - room[i];
+            });
+            SolveOptions o;
+            o.accuracy = AccuracyLevel::VeryHigh;
+            o.precision = k % 3 ? Precision::FP32 : Precision::FP64;
+            o.tMax = 200;
+            o.computeTTR = true;
+            o.obstacles = hjb::ObstacleDistance(walls);
+            const Flow f(g, {wind * std::cos(to), wind * std::sin(to)});
+            const SolveResult r = hjb::gpu::solveGPU_Drifter(g, v0, o, f.x, f.y, 1.0, 0.0);
+            int reached = 0;
+            for (int i = 0; i < v0.size(); ++i) reached += room[i] <= 0 && (r.final_data[i] <= 0 || std::isfinite(r.ttr[i]));
+            leaks += reached > 0;
+        }
+        CHECK(leaks == 0, "walls of %.1f cells: %d of 24 rooms leak", wall, leaks);
+    }
+}
+
 // Wall across the domain with an opening at the top, still air. The shortest
 // path behind the wall bends at its corner.
 HJB_TEST(drifter_obstacle_and_target_terms) {

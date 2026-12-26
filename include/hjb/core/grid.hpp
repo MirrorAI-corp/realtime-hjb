@@ -21,7 +21,9 @@ struct Grid {
     int total_points = 0;                     ///< Product of N[0..dim-1]
 
     /// Coordinate of every point: xs[d][i] == coord(d, idx[d]) for the
-    /// multi-index idx of point i.
+    /// multi-index idx of point i. Filled for up to 4 dimensions and empty beyond,
+    /// where it would take far more memory than the solve; use unflatIndex() and
+    /// coord() there.
     ///
     /// xs takes 8 * dim * total_points bytes: 25 MB for 101^3 points, 216 MB for
     /// 51^4. Copying a Grid copies it, so pass grids by reference. The library
@@ -29,14 +31,19 @@ struct Grid {
     /// the memory with `grid.xs = {}`.
     std::vector<std::vector<double>> xs;
 
-    /// Create a grid. Throws std::invalid_argument unless 1 <= dim <= 4 and,
+    /// Create a grid. Throws std::invalid_argument unless 1 <= dim <= 6 and,
     /// in every dimension, min < max (both finite), N >= 2 and the points are
-    /// distinct in double precision, with at most 2^31 - 1 points in total.
+    /// distinct in double precision, with at most 2^31 - 1 points in total. With
+    /// fill_xs = false, xs stays empty.
     static Grid create(int dim,
                        const std::array<double, kMaxDim>& gmin,
                        const std::array<double, kMaxDim>& gmax,
                        const std::array<int, kMaxDim>& gN,
-                       const std::array<BoundaryType, kMaxDim>& gbdry);
+                       const std::array<BoundaryType, kMaxDim>& gbdry,
+                       bool fill_xs = true);
+
+    /// A copy with an empty xs, which takes no memory.
+    Grid withoutXs() const;
 
     /// Flat index from multi-index (row-major: last dimension varies fastest)
     int flatIndex(const int* idx) const;

@@ -8,7 +8,7 @@
 
 namespace {
 
-std::atomic<long> allocations{0}, streams{0}, default_stream_uses{0};
+std::atomic<long> allocations{0}, streams{0}, libraries{0}, ever{0}, default_stream_uses{0};
 thread_local long calls = 0, fail_at = 0;
 thread_local const char* failed = "";
 
@@ -19,6 +19,13 @@ bool fails(const char* name) {
     return true;
 }
 
+/// Counts a kernel launch and returns the shared memory to launch it with. No GPU has a
+/// gigabyte per block, so a launch that has to fail does.
+std::size_t launching(std::size_t shared_memory, cudaStream_t stream) {
+    if (!stream) ++default_stream_uses;
+    return fails("kernel launch") ? std::size_t(1) << 30 : shared_memory;
+}
+
 } // namespace
 
 namespace test {
@@ -27,6 +34,8 @@ void failCudaCall(long n) { fail_at = n > 0 ? calls + n : 0; failed = ""; }
 const char* failedCudaCall() { return failed; }
 long liveAllocations() { return allocations; }
 long liveStreams() { return streams; }
+long liveLibraries() { return libraries; }
+long allocationsEver() { return ever; }
 long defaultStreamUses() { return default_stream_uses; }
 } // namespace test
 
@@ -41,14 +50,18 @@ cudaError_t __real_cudaStreamCreateWithFlags(cudaStream_t*, unsigned int);
 cudaError_t __real_cudaStreamDestroy(cudaStream_t);
 cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
 cudaError_t __real_cudaGetLastError();
-unsigned __real___cudaPushCallConfiguration(dim3, dim3, std::size_t, cudaStream_t);
+cudaError_t __real_cudaLibraryLoadData(cudaLibrary_t*, const void*, cudaJitOption*, void**, unsigned int,
+                                       cudaLibraryOption*, void**, unsigned int);
+cudaError_t __real_cudaLibraryUnload(cudaLibrary_t);
+cudaError_t __real_cudaLaunchKernel(const void*, dim3, dim3, void**, std::size_t, cudaStream_t);
+cudaError_t __real___cudaLaunchKernel(cudaKernel_t, dim3, dim3, void**, std::size_t, cudaStream_t);
 
 cudaError_t __wrap_cudaMalloc(void** p, std::size_t bytes) {
     // A petabyte is refused at once and takes no memory, on any GPU. Unlike an
     // error made up here, it is also what the next cudaGetLastError() returns.
     if (fails("cudaMalloc")) return __real_cudaMalloc(p, std::size_t(1) << 50);
     const cudaError_t e = __real_cudaMalloc(p, bytes);
-    if (e == cudaSuccess) ++allocations;
+    if (e == cudaSuccess) ++allocations, ++ever;
     return e;
 }
 
@@ -94,12 +107,30 @@ cudaError_t __wrap_cudaGetLastError() {
     return fails("cudaGetLastError") ? cudaErrorNoKernelImageForDevice : e;
 }
 
-// The first half of a kernel launch in the code that nvcc generates.
-unsigned __wrap___cudaPushCallConfiguration(dim3 grid, dim3 block, std::size_t shared_memory, cudaStream_t stream) {
-    if (!stream) ++default_stream_uses;
-    // No GPU has a gigabyte of shared memory per block, so the launch fails.
-    if (fails("kernel launch")) shared_memory = std::size_t(1) << 30;
-    return __real___cudaPushCallConfiguration(grid, block, shared_memory, stream);
+cudaError_t __wrap_cudaLibraryLoadData(cudaLibrary_t* library, const void* code, cudaJitOption* jit, void** jit_values,
+                                       unsigned int jit_count, cudaLibraryOption* options, void** values, unsigned int count) {
+    if (fails("cudaLibraryLoadData")) return cudaErrorMemoryAllocation;
+    const cudaError_t e = __real_cudaLibraryLoadData(library, code, jit, jit_values, jit_count, options, values, count);
+    if (e == cudaSuccess) ++libraries, ++ever;
+    return e;
+}
+
+cudaError_t __wrap_cudaLibraryUnload(cudaLibrary_t library) {
+    const cudaError_t e = __real_cudaLibraryUnload(library);
+    if (e == cudaSuccess) --libraries;
+    return e;
+}
+
+// Run-time kernels are launched with the first of these. The code that nvcc generates for
+// kernel<<<...>>>() calls the first with CUDA 12 and the second with CUDA 13.
+cudaError_t __wrap_cudaLaunchKernel(const void* kernel, dim3 grid, dim3 block, void** args, std::size_t shared_memory,
+                                    cudaStream_t stream) {
+    return __real_cudaLaunchKernel(kernel, grid, block, args, launching(shared_memory, stream), stream);
+}
+
+cudaError_t __wrap___cudaLaunchKernel(cudaKernel_t kernel, dim3 grid, dim3 block, void** args, std::size_t shared_memory,
+                                      cudaStream_t stream) {
+    return __real___cudaLaunchKernel(kernel, grid, block, args, launching(shared_memory, stream), stream);
 }
 
 } // extern "C"

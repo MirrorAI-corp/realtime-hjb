@@ -16,8 +16,8 @@
 namespace hjb {
 
 /// True if the grid covers state x (entries beyond grid.dim are ignored).
-/// Both ends of a non-periodic dimension belong to the grid. A periodic
-/// dimension covers every finite value. NaN and infinity are never covered.
+/// Both ends of a non-periodic dimension belong to the grid, up to round-off. A
+/// periodic dimension covers every finite value. NaN and infinity are never covered.
 bool contains(const Grid& grid, const std::array<double, kMaxDim>& x) noexcept;
 
 /// Value of `field` at state x by multilinear interpolation between the 2^dim

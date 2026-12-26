@@ -31,7 +31,10 @@ void Validator::grid(int dim) const {
         total *= grid_.N[d];
         // The kernels index cells with int and round the launch size up to a
         // whole block of at most 256 threads.
-        if (total > INT_MAX - 256) fail("the grid has too many points for one solve");
+        constexpr int kMostPoints = INT_MAX - 256;
+        if (total > kMostPoints)
+            fail("the grid has too many points for one solve, which takes at most " + std::to_string(kMostPoints) +
+                 "; use fewer per dimension");
     }
     if (total != grid_.total_points) fail("the grid is not valid; build it with Grid::create");
 }

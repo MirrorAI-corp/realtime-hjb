@@ -5,8 +5,70 @@ can change between minor versions.
 
 ## [Unreleased]
 
-This version corrects results. Read "Results that change" before you update a
-program that relies on them, and recompile: the layout of `ArrayND` is different.
+This version solves systems that you write as formulas, with one to six states. It also
+corrects results of the five existing functions. If you update a program, read
+"Migrating from 0.1.2" and "Results that change".
+
+### Systems of formulas (new)
+
+- `hjb::Model`: the rates of change of any system that is linear in its control and
+  disturbance, as formulas in plain C++. Inputs are limited to intervals or balls, and
+  the limits may depend on states, time and parameters. `Field` adds measured data,
+  `saturate()` a state that cannot leave its range. What cannot be solved correctly is
+  refused with a message that names the term or the place.
+- Four questions: `reach()`, also around obstacles with `keepOut()`, `avoid()`,
+  `stay()` and `worst()`. Sets, rates and limits may change over time.
+- `hjb::Solver` derives the Hamiltonian, the dissipation and the time step, generates a
+  GPU kernel and compiles it at run time with NVIDIA's libnvrtc. It runs as fast as a
+  kernel written by hand for the same rules, within 2 % for Air3D on a Jetson AGX Thor.
+  `solveUntilSettled()` gives answers without a time limit. `set()`
+  changes parameters and tables without compiling, `saveKernel()` takes a kernel to a
+  robot without the compiler, and `Backend::Host` solves on the CPU. `distanceMap()`
+  turns a map of blocked points into an obstacle.
+- Beside a ridge of V and at the edge of the grid, the control gains no more than a scheme of
+  first order gives, because errors of a higher order add up there and would call lost states
+  safe. That costs up to 9 % of the time with three to five states, and up to 14 % with six.
+- Answers in words: `verdict()` with a margin for the error of the grid, `value()` as
+  bounds, `arrival()`, `inputs()` with the best inputs of both players, and
+  `report()`.
+- `reduce()` finds relative states and common motions, proves them from the formulas
+  and solves the smaller problem, for example two vehicles in a wind with three states
+  instead of six. It also takes your own coordinates and proves that they are enough.
+  `decompose()` splits sets into parts and says whether the result is exact or a bound.
+  `PlanSolver` solves such a problem again and again.
+- `SafetyFilter` changes the input of another controller only where that is needed to
+  stay safe, for one or several answers. `audit()` tests an answer by simulating the
+  original system.
+- Eight [examples](docs/systems.md#examples) on the ground, in the air, at sea, in space
+  and in a power network. Each checks itself against known answers.
+- New pages: [Your own system](docs/systems.md) and [Fewer
+  states](docs/reductions.md). A test compiles and runs all code in the documentation.
+
+### Migrating from 0.1.2
+
+1. **Recompile everything** that includes the headers. The layouts of `ArrayND`,
+   `Grid` and `SolveOptions` are different.
+2. **CUDA 12.8 or later** is needed to build the library and to link a prebuilt one.
+   Programs that use `hjb::Solver` need `libnvrtc.so` where they run, or a saved
+   kernel. The five functions do not.
+3. **`kMaxDim` is 6** and was 4. Write `std::array<double, hjb::kMaxDim>` instead of
+   `std::array<double, 4>`, in calls of `Grid::create()`, the shapes, `unflatIndex()`
+   and the like. An `int idx[4]` that is passed to `unflatIndex()` still works for up
+   to four dimensions.
+4. **`Grid::xs` is empty beyond four dimensions**, where it would take more memory than
+   the solve. Use `grid.unflatIndex(i, idx)` and `grid.coord(d, idx[d])`.
+5. **`SolveOptions::obstacle_sdf` is now `obstacles`** and wants a type that says
+   whether the values are a mask or a distance; see below. The compiler finds these
+   places.
+6. **Catch exceptions.** Failures and unusable arguments throw, where 0.1.2 ended the
+   process, ignored the argument or returned V0.
+7. **Behaviour that changes without a message from the compiler:**
+   - results, as listed in the next section, among them the 4D tubes, walls in 4D and
+     drifter labels;
+   - where a target and an obstacle overlap, the obstacle wins;
+   - `SolveResult::ttr` is empty when `computeTTR` is false, for all solvers;
+   - `Debug` builds are not optimized any more.
+8. The macros `HJB_HD` and `HJB_D` are gone from the headers.
 
 ### Results that change
 
@@ -40,6 +102,13 @@ closed form gives one.
   now have a type of their own and are converted to a distance, which gave none in
   those problems; see `SolveOptions::obstacles` below. A distance about as steep as V0
   is used as before.
+- **Obstacles with WENO5.** They hold now. The scheme let the front through walls: of 60
+  small closed rooms at an angle, with walls 4 cells thick, 41 counted as reached after six
+  crossings of the domain, now none. Of 2000 targets inside a closed ring in a varying
+  flow, 500 were reached from outside, now none. Behind a wall, arrival times are 10 to
+  16 % less exact than before, on the late side. Solves with obstacles take longer, see
+  [Performance](docs/performance.md#single-precision-real-time-mode). Results without
+  obstacles and with `AccuracyLevel::Low` do not change.
 - **Obstacles that cover part of a target.** The obstacle now wins, also at time 0.
   The order is max(obstacles, min(target_sdf, V)); it was min(target_sdf, max(V,
   obstacles)). A target covered by an obstacle one cell larger let 7123 cells be
@@ -90,6 +159,7 @@ not change.
   and adds its install rules only with `HJB_INSTALL`. `Debug` builds are not
   optimized any more.
 - The examples reject arguments they do not understand.
+- Grids, shapes, queries, obstacles and `writeNpy` take up to six dimensions.
 
 ### Added
 
@@ -101,10 +171,11 @@ not change.
 - Solves can run from several host threads and next to other CUDA work. Each has its
   own stream. In 0.1.2, Air3D ended the process when another thread used CUDA.
 - Periodic axes in the 4D solver.
-- `benchmarks/hjb_benchmark` (`HJB_BUILD_BENCHMARKS`), tests of every solver against
-  closed-form solutions, and host tests that CI runs without a GPU.
+- `benchmarks/hjb_benchmark` (`HJB_BUILD_BENCHMARKS`), also for systems of formulas,
+  tests of every solver against closed-form solutions, and host tests that CI runs
+  without a GPU.
 - The docs state the limits of the method: accuracy of the default scheme, thin
-  obstacles, masks, boundaries and the domain margin of the 4D solver.
+  obstacles, masks, boundaries, the slope of V0 and the domain margin of the 4D solver.
 
 ### Performance
 

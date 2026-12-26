@@ -2,10 +2,14 @@
 
 ## Requirements
 
-- Linux (tested on Ubuntu 22.04)
+- Linux (tested on Ubuntu 22.04 and 24.04)
 - An NVIDIA GPU and a driver that supports your CUDA toolkit
-- CUDA toolkit 12 or 13 (tested with 13.2)
-- CMake 3.18 or later and a C++17 compiler (tested with GCC 11)
+- CUDA toolkit 12.8 or later (tested with 12.8, 13.0 and 13.2)
+- CMake 3.18 or later and a C++17 compiler (tested with GCC 11 and 13)
+- For systems written as formulas, NVIDIA's run-time compiler `libnvrtc.so` where the
+  program runs. It is a part of the CUDA toolkit. See [Using RealtimeHJB in your
+  project](using-in-your-project.md#the-run-time-compiler) for computers without the
+  toolkit
 
 The library has no other dependencies.
 
@@ -47,9 +51,10 @@ not optimized; to debug inside kernels as well, add `-DCMAKE_CUDA_FLAGS=-G`.
 ctest --test-dir build --output-on-failure
 ```
 
-The tests take a few seconds. They compare the solvers with closed-form answers
+The tests take five to ten minutes. They compare the solvers with closed-form answers
 wherever one exists, and check the Air3D tube against the value verified against
-hj_reachability. On a machine without a GPU, run the tests of the host code only:
+hj_reachability. On a machine without a GPU, run the tests of the host code only. They
+solve systems of formulas on the CPU:
 
 ```bash
 ctest --test-dir build -L host --output-on-failure
@@ -66,9 +71,14 @@ cd build/examples
 ./air3d_brt 101 fp64        # finer grid, double precision
 ./time_to_reach_2d          # time-to-reach for a vehicle in wind
 ./pursuit_evasion_4d        # 4D pursuit-evasion on a 31^4 grid
+./floor_plan                # a way through a building, written as formulas
 ```
 
-Each prints the number of reached cells, the solve time and a value at one state.
+The first three use the [functions for five systems](solvers.md) and print the number of
+reached cells, the solve time and a value at one state. The last one is one of [eight
+programs](systems.md#examples) that write their own system as formulas. They check their
+answers against known ones, and with `--host` they run without a GPU.
+
 `air3d_brt` writes `air3d_V.npy` and `time_to_reach_2d` writes `ttr.npy`; both
 explain their arguments with `--help`. To plot the files (needs numpy and
 matplotlib):
@@ -84,14 +94,50 @@ For your own arrays, give the corners with `--lower` and `--upper`.
 The examples are short and commented; they are the best starting point for your
 own code.
 
-## Write your own solve
+## Write your first solve
 
-Every solve follows the same four steps.
+A vehicle flies in any direction at up to 1 m/s, in a wind of 0.4 m/s along x with gusts
+of up to 0.25 m/s. From where does it reach a disc of radius 0.1 within 1.5 s, and how
+soon?
+
+<!-- cpp -->
+```cpp
+#include <hjb/hjb.hpp>
+
+hjb::Model m;
+const hjb::Expr x = m.state("x"), y = m.state("y");
+const std::vector<hjb::Expr> u = m.control("u", hjb::Ball{2, 1.0});
+const std::vector<hjb::Expr> gust = m.disturbance("gust", hjb::Ball{2, 0.25});
+m.rate(x, 0.4 + u[0] + gust[0]);
+m.rate(y, u[1] + gust[1]);
+
+hjb::Solver solver(reach(m, hypot(x, y) - 0.1), hjb::gridFor(m, {{-1, 1, 201}, {-1, 1, 201}}));
+const auto answer = solver.solve(1.5);
+
+const std::vector<double> state = {0.6, 0.0};   // it has to fly against the wind
+if (answer->verdict(state) == hjb::Verdict::Guaranteed)
+    std::printf("reached within %.2f s\n", answer->arrival(state));   // 1.43 s
+```
+<!-- cpp more
+check(answer->verdict(state) == hjb::Verdict::Guaranteed && std::fabs(answer->arrival(state) - 0.5 / 0.35) < 0.005);
+-->
+
+The exact time is 0.5 m / (1 - 0.25 - 0.4) m/s = 1.429 s. [Your own system](systems.md)
+goes on from here: other questions, moving targets, obstacles, safety filters, and what
+limits an answer.
+
+## Use one of the five functions
+
+Five systems have a function of their own, which takes arrays instead of formulas. Use
+them if your data are arrays on the grid, if you want labels for several agents, or if
+nothing may be compiled at run time; see [Solvers](solvers.md#which-one-to-use). Every
+solve follows the same four steps.
 
 **1. Make a grid.** Give the number of dimensions, the lower and upper corners,
 the number of points per dimension and the boundary condition of each
 dimension:
 
+<!-- cpp -->
 ```cpp
 #include <hjb/hjb.hpp>
 using hjb::BoundaryType;
@@ -107,8 +153,8 @@ explains why). Grid values are stored row-major (the last dimension
 varies fastest); `grid.flatIndex2D(i, j)` and `grid.unflatIndex(flat, idx)`
 convert between flat and multi-indices.
 
-**2. Describe the target.** The initial value function must be negative exactly
-on the target set. A signed distance works best. Use the helpers in
+**2. Describe the target.** The initial value function must be negative exactly on the
+target set. A signed distance works best, with a slope of about 1. Use the helpers in
 `shapes.hpp`, or fill an `ArrayND` yourself:
 
 ```cpp
@@ -173,10 +219,12 @@ solve itself, so time the second call when you benchmark.
 
 ## Next steps
 
+- [Your own system](systems.md) and [Fewer states](reductions.md) cover systems of
+  formulas from the equations to the control loop.
 - [Concepts](concepts.md) explains what the value function, the tube and the
   time-to-reach mean, the sign conventions, and the limits of the method:
   obstacles, boundaries and accuracy.
-- [Solvers](solvers.md) gives the dynamics and options of each solver.
+- [Solvers](solvers.md) gives the dynamics and options of the five functions.
 - [Using RealtimeHJB in your project](using-in-your-project.md) shows how to
   link the library from another CMake project, and covers errors, threads and
   memory.

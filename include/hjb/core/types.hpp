@@ -7,30 +7,19 @@
 #include <limits>
 #include <cmath>
 
-// Host/device annotation macros
-#ifdef __CUDACC__
-#define HJB_HD __host__ __device__
-#define HJB_D  __device__
-#else
-#define HJB_HD
-#define HJB_D
-#endif
-
 namespace hjb {
 
 /// Maximum supported grid dimensions
-constexpr int kMaxDim = 4;
+constexpr int kMaxDim = 6;
 
-/// Scheme order, for the solvers that offer a choice (holonomic and drifter):
-/// Low (first-order upwind, forward Euler, the default) or VeryHigh
-/// (fifth-order WENO, third-order TVD Runge-Kutta). High is treated as
-/// VeryHigh; Medium is second-order ENO for the holonomic solver and first
-/// order for the drifter. See SolveOptions::accuracy for how accurate they are.
+/// Order of the scheme in space and time, for hjb::Solver and for those of the five functions
+/// that offer a choice (holonomic and drifter). SolveOptions of the five functions starts
+/// with Low and says how accurate the levels are, SolverOptions of hjb::Solver with VeryHigh.
 enum class AccuracyLevel {
-    Low,
-    Medium,
-    High,
-    VeryHigh
+    Low,       ///< first-order upwind, forward Euler
+    Medium,    ///< second-order ENO, second-order Runge-Kutta; in the drifter function the same as Low
+    High,      ///< the same as VeryHigh
+    VeryHigh   ///< fifth-order WENO, third-order TVD Runge-Kutta
 };
 
 /// Lax-Friedrichs dissipation type (reserved, has no effect; see
@@ -62,9 +51,10 @@ enum class BoundaryType {
 /// Floating-point precision of the GPU solve. FP32 is the real-time mode:
 /// on consumer GPUs, where FP64 runs at 1/64 of the FP32 rate, it is 15 to 30
 /// times faster with WENO5. On the problems of docs/performance.md both
-/// precisions give the same reachable cells.
+/// precisions give the same reachable cells. SolveOptions of the five functions
+/// starts with FP64, SolverOptions of hjb::Solver with FP32.
 enum class Precision {
-    FP64,  ///< Double precision (default)
+    FP64,  ///< Double precision
     FP32   ///< Single precision
 };
 
