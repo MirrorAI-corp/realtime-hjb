@@ -501,7 +501,7 @@ KernelSource::KernelSource(const Question& q, Precision precision, int order) {
         formulas.push_back(t.weight);
         formulas.insert(formulas.end(), t.gain.begin(), t.gain.end());
         for (int i = 0; i < dim && q.meaning == kDanger; ++i) {
-            const auto row = t.gain.begin() + i * t.size;
+            const auto row = t.gain.begin() + std::ptrdiff_t(i) * t.size;
             const bool moves = !std::all_of(row, row + t.size, [](const Expr& e) { return e.isConstant() && e.constant() == 0; });
             formulas.push_back(moves ? q.game.bound(algebra, std::size_t(i), &t) / max(abs(t.weight), 1e-30) : Expr(0.0));
         }
