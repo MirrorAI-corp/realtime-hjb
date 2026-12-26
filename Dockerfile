@@ -14,8 +14,11 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$
  && cmake --install build \
  && install -D -t /opt/realtime-hjb/bin \
       build/examples/air3d_brt build/examples/time_to_reach_2d build/examples/pursuit_evasion_4d \
+      build/examples/floor_plan build/examples/following build/examples/two_aircraft \
+      build/examples/ship_encounter build/examples/close_approach build/examples/hover \
+      build/examples/generator build/examples/moving_target \
       build/examples/wildfire/wildfire_voronoi build/examples/wildfire/fleet_sim \
-      build/tests/hjb_tests build/tests/hjb_host_tests
+      build/tests/hjb_tests build/tests/hjb_general_gpu_tests build/tests/hjb_host_tests
 
 FROM nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
 COPY --from=build /opt/realtime-hjb /opt/realtime-hjb
@@ -26,4 +29,5 @@ LABEL org.opencontainers.image.source="https://github.com/MirrorAI-corp/realtime
       org.opencontainers.image.description="RealtimeHJB: GPU Hamilton-Jacobi reachability, with examples and tests" \
       org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /work
-CMD ["hjb_tests"]
+# The five functions, then hjb::Solver with kernels that are compiled at run time.
+CMD ["sh", "-c", "hjb_tests && hjb_general_gpu_tests"]

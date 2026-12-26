@@ -30,8 +30,9 @@
 using namespace test;
 
 // Counts heap allocations, for the functions that promise to make none. Not
-// inlined, because GCC then warns about free() on memory from operator new.
-static long g_allocations = 0;
+// inlined, because GCC then warns about free() on memory from operator new. Each thread has
+// its own number: sharing one makes code with several threads ten times slower.
+static thread_local long g_allocations = 0;
 __attribute__((noinline)) void* operator new(std::size_t n) {
     ++g_allocations;
     if (void* p = std::malloc(n ? n : 1)) return p;
@@ -81,7 +82,7 @@ HJB_TEST(grid_indexing_and_spacing) {
 }
 
 HJB_TEST(grid_xs_holds_the_coordinates) {
-    for (int dim = 1; dim <= hjb::kMaxDim; ++dim) {
+    for (int dim = 1; dim <= 4; ++dim) {
         hjb::Grid g = hjb::Grid::create(dim, {-1, 0.3, 2, -7}, {1, 1.1, 2.5, 9}, {5, 2, 7, 3}, {E, P, C, E});
         int idx[hjb::kMaxDim], wrong = 0;
         bool sizes = int(g.xs.size()) == dim;
@@ -94,15 +95,46 @@ HJB_TEST(grid_xs_holds_the_coordinates) {
     }
 }
 
+// Beyond four dimensions the coordinates of all points would take more memory than a solve.
+HJB_TEST(grid_of_five_and_six_dimensions) {
+    for (int dim = 5; dim <= 6; ++dim) {
+        const hjb::Grid g = hjb::Grid::create(dim, {-1, 0, 2, -7, 0, 1}, {1, 1, 3, 9, 6, 2}, {3, 4, 2, 5, 6, 3}, {E, E, E, E, P, E});
+        CHECK(g.xs.empty(), "%dD: xs is empty", dim);
+        const hjb::ArrayND ball = hjb::shapeSphere(g, {0.1, 0.2, 2.5, 1, 5.5, 1.5}, 0.7);
+        const hjb::ArrayND tube = hjb::shapeCylinder(g, {false, true, false, true, false, true}, {0.1, 0, 2.5, 0, 5.5, 0}, 0.7);
+        const hjb::ArrayND box = hjb::shapeRectangle(g, {-1, 0.5, 2, -kInf, -1, 1.2}, {0, kInf, 2.5, 3, 1, 1.8});
+        const double c[6] = {0.1, 0.2, 2.5, 1, 5.5, 1.5}, lo[6] = {-1, 0.5, 2, -kInf, -1, 1.2}, hi[6] = {0, kInf, 2.5, 3, 1, 1.8};
+        int points = 0;
+        double worst = 0;
+        forEachPoint(g, [&](int i, const double* x) {
+            double all = 0, some = 0, face = -kInf;
+            for (int d = 0; d < dim; ++d) {
+                double r = std::fabs(x[d] - c[d]);
+                if (d == 4) r = std::fmin(r, 6 - r);
+                all += r * r;
+                if (d % 2 == 0) some += r * r;
+                face = std::fmax(face, d == 4 ? std::fmin(x[d], 6 - x[d]) - 1 : std::fmax(lo[d] - x[d], x[d] - hi[d]));
+            }
+            worst = std::fmax(worst, std::fabs(ball[i] - (std::sqrt(all) - 0.7)));
+            worst = std::fmax(worst, std::fabs(tube[i] - (std::sqrt(some) - 0.7)));
+            worst = std::fmax(worst, std::fabs(box[i] - face));
+            ++points;
+        });
+        CHECK(points == (dim == 5 ? 720 : 2160) && worst < 1e-14, "%dD: %d points, largest error of the shapes %.1e", dim, points, worst);
+    }
+}
+
 HJB_TEST(grid_rejects_invalid_arguments) {
     auto make = [](int dim, double lo, double hi, int n, hjb::BoundaryType b = E) {
         return [=] { hjb::Grid::create(dim, {lo, lo, lo, lo}, {hi, hi, hi, hi}, {n, n, n, n}, {b, b, b, b}); };
     };
     CHECK(throws<std::invalid_argument>(make(0, -1, 1, 11)), "dim 0");
-    CHECK(throws<std::invalid_argument>(make(5, -1, 1, 11)), "dim 5");
+    CHECK(rejects([] { hjb::Grid::create(7, {}, {1, 1, 1, 1, 1, 1}, {3, 3, 3, 3, 3, 3}, {}); }, "between 1 and 6"), "dim 7");
     CHECK(throws<std::invalid_argument>(make(2, 1, -1, 11)), "min > max");
     CHECK(throws<std::invalid_argument>(make(2, -1, 1, 1)), "one point");
     CHECK(throws<std::invalid_argument>(make(4, -1, 1, 300)), "300^4 points");
+    CHECK(rejects([] { hjb::Grid::create(6, {}, {1, 1, 1, 1, 1, 1}, {64, 64, 64, 64, 64, 64}, {}); }, "2^31 - 1"),
+          "2^36 points, which is 0 in 32 bits");
     CHECK(throws<std::invalid_argument>(make(2, -1, INFINITY, 11)), "infinite domain");
     // Near 1e6 doubles are 1.2e-10 apart, so 11 points do not fit into 1e-9.
     CHECK(rejects(make(1, 1e6, 1e6 + 1e-9, 11), "distinct"), "points closer than the double spacing");
@@ -227,6 +259,7 @@ HJB_TEST(npy_file_contents) {
     const std::string type = "{'descr': '<f8', 'fortran_order': False, 'shape': ";
     CHECK(written({1, -2.5, kInf, 4, 5, 6}, {2, 3}, type + "(2, 3), }"), "2 x 3 array");
     CHECK(written({1, 2}, {2}, type + "(2, ), }"), "1D array");
+    CHECK(written({1, 2, 3, 4}, {1, 2, 1, 1, 2, 1}, type + "(1, 2, 1, 1, 2, 1), }"), "6D array");
     CHECK(written({}, {0, 4}, type + "(0, 4), }"), "empty array");
     std::filesystem::remove(path);
 }
@@ -262,16 +295,22 @@ HJB_TEST(query_contains) {
     int outside = 0;
     for (int n = 2; n < 400; ++n) {
         hjb::Grid h = line(-0.7, 0.1, n);
-        for (int i = 0; i < n; ++i) outside += !hjb::contains(h, {h.coord(0, i)});
+        for (int i = 0; i < n; ++i)   // a program may compute them with or without fused multiply-add
+            outside += !hjb::contains(h, {h.coord(0, i)}) + !hjb::contains(h, {std::fma(double(i), h.dx[0], h.min[0])});
     }
     CHECK(outside == 0, "%d of the points of 398 grids are outside their own grid", outside);
+    const double above = std::nextafter(1.0, 2.0), below = std::nextafter(-1.0, -2.0);
+    hjb::ArrayND f = sample(g, [](const double* x) { return x[0]; });
+    CHECK(hjb::contains(g, {above, 0}) && hjb::contains(g, {below, 0}) && hjb::valueAt(g, f, {above, 0}) == g.coord(0, 20) &&
+          hjb::valueAt(g, f, {below, 0}) == -1, "round-off beyond an end gives the value at the end");
 }
 
 // Multilinear interpolation and central differences are exact for V linear in x.
 HJB_TEST(query_is_exact_for_linear_fields) {
-    const double slope[4] = {2, -3, 0.5, 4};
-    for (int dim = 1; dim <= 4; ++dim) {
-        hjb::Grid g = hjb::Grid::create(dim, {-1, -2, 0, 5}, {1, 2, 0.5, 6}, {7, 2, 9, 6}, {E, E, C, E});
+    const double slope[6] = {2, -3, 0.5, 4, -1, 7};
+    for (int dim = 1; dim <= 6; ++dim) {
+        hjb::Grid g = hjb::Grid::create(dim, {-1, -2, 0, 5, -3, 1}, {1, 2, 0.5, 6, 3, 1.5}, {7, 2, 9, 6, 4, 3},
+                                        {E, E, C, E, E, C});
         auto exact = [&](const double* x) {
             double v = 1;
             for (int d = 0; d < dim; ++d) v += slope[d] * x[d];
@@ -286,7 +325,7 @@ HJB_TEST(query_is_exact_for_linear_fields) {
                 x[d] = k % 4 ? uniform(g.min[d], g.max[d]) : (k >> d & 4 ? g.min[d] : g.max[d]);
             e_value = std::fmax(e_value, std::fabs(hjb::valueAt(g, f, x) - exact(x.data())));
             const State p = hjb::gradientAt(g, f, x);
-            for (int d = 0; d < 4; ++d) e_gradient = std::fmax(e_gradient, std::fabs(p[d] - (d < dim ? slope[d] : 0)));
+            for (int d = 0; d < 6; ++d) e_gradient = std::fmax(e_gradient, std::fabs(p[d] - (d < dim ? slope[d] : 0)));
         }
         CHECK(e_value < 1e-13 && e_gradient < 1e-12, "%dD: largest error of the value %.1e, of the gradient %.1e",
               dim, e_value, e_gradient);
@@ -585,16 +624,16 @@ HJB_TEST(validator_time_step) {
 
 using hjb::detail::ObstacleTerm;
 
-// Against the distances to all cells, on random grids of 1 to 3 dimensions with
+// Against the distances to all cells, on random grids of 1 to 6 dimensions with
 // unequal spacing and periodic axes.
 HJB_TEST(signed_distance_matches_brute_force) {
     double worst = 0.0;
     int grids = 0;
-    for (int k = 0; k < 300; ++k) {
-        const int dim = 1 + k % 3, most = dim == 1 ? 40 : dim == 2 ? 14 : 7;
-        std::array<double, 4> lo{}, hi{};
-        std::array<int, 4> n{};
-        std::array<hjb::BoundaryType, 4> b{};
+    for (int k = 0; k < 360; ++k) {
+        const int dim = k < 300 ? 1 + k % 3 : 4 + k % 3, most = dim == 1 ? 40 : dim == 2 ? 14 : dim == 3 ? 7 : dim == 4 ? 5 : 3;
+        std::array<double, hjb::kMaxDim> lo{}, hi{};
+        std::array<int, hjb::kMaxDim> n{};
+        std::array<hjb::BoundaryType, hjb::kMaxDim> b{};
         for (int d = 0; d < dim; ++d) {
             hi[d] = uniform(0.5, 5);
             n[d] = 2 + int(uniform(0, most - 1));
@@ -609,10 +648,12 @@ HJB_TEST(signed_distance_matches_brute_force) {
         std::vector<int> free_cell;
         const std::vector<double> got = hjb::detail::signedDistance(g, inside, &free_cell);
         const double half = 0.5 * *std::min_element(g.dx.begin(), g.dx.begin() + dim);
+        std::vector<double> at(std::size_t(dim) * g.total_points);
+        forEachPoint(g, [&](int i, const double* x) { std::copy(x, x + dim, &at[std::size_t(dim) * i]); });
         auto distance = [&](int i, int j) {
             double sum = 0.0;
             for (int d = 0; d < dim; ++d) {
-                double x = std::fabs(g.xs[d][i] - g.xs[d][j]);
+                double x = std::fabs(at[std::size_t(dim) * i + d] - at[std::size_t(dim) * j + d]);
                 if (b[d] == P) x = std::min(x, hi[d] - lo[d] - x);
                 sum += x * x;
             }
@@ -897,6 +938,20 @@ HJB_TEST(obstacle_types_do_not_mix) {
     static_assert(!std::is_constructible_v<ObstacleMask, std::vector<double>> && !std::is_constructible_v<ObstacleDistance, std::vector<bool>>);
     static_assert(!std::is_constructible_v<ObstacleMask, ObstacleDistance> && !std::is_constructible_v<ObstacleDistance, ObstacleMask>);
     CHECK(std::holds_alternative<ObstacleDistance>(hjb::SolveOptions().obstacles), "checked by the compiler; the default is no obstacles");
+}
+
+// The same distance for a Field: with the other sign, and finite.
+HJB_TEST(distance_map_for_a_field) {
+    const std::vector<hjb::Field::Axis> axes = {{0, 4, 5}, {0, 6, 6, true}};   // steps of 1, the second axis goes round
+    std::vector<bool> blocked(30);
+    const std::vector<double> empty = hjb::distanceMap(axes, hjb::ObstacleMask(blocked));
+    CHECK(empty.size() == 30 && std::all_of(empty.begin(), empty.end(), [](double v) { return near(v, std::hypot(4, 6), 1e-12); }), "nothing is blocked: %.3f everywhere", empty[0]);
+    blocked[2 * 6] = true;   // (2, 0)
+    const hjb::Field walls("walls", axes, hjb::distanceMap(axes, hjb::ObstacleMask(blocked)));
+    const auto at = [&](int i, int j) { return walls.values()[std::size_t(i * 6 + j)]; };
+    CHECK(near(at(2, 0), -0.5, 1e-12) && near(at(2, 1), 0.5, 1e-12) && near(at(2, 5), 0.5, 1e-12) && near(at(4, 0), 1.5, 1e-12) && near(at(3, 3), std::sqrt(10.0) - 0.5, 1e-12),
+          "%.2f inside, %.2f and %.2f beside it, %.2f and %.2f away", at(2, 0), at(2, 1), at(2, 5), at(4, 0), at(3, 3));
+    CHECK(rejects([&] { hjb::distanceMap({}, hjb::ObstacleMask(blocked)); }, "1 to 6 axes") && rejects([&] { hjb::distanceMap(axes, hjb::ObstacleMask(std::vector<bool>(7))); }, "mask has 7 entries"), "a map that does not fit");
 }
 
 HJB_TEST(obstacle_distance_function) {

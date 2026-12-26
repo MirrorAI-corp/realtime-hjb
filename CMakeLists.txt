@@ -35,9 +35,21 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
 endif()
 enable_language(CUDA)
 set(CMAKE_CUDA_STANDARD 17)
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit 12.8 REQUIRED)   # the first with cudaLibraryLoadData
+find_package(Threads REQUIRED)
 
 configure_file(cmake/version.hpp.in ${PROJECT_BINARY_DIR}/include/hjb/version.hpp @ONLY)
+
+# Headers under src/ that generated kernels include. They become strings in the
+# library, because a kernel is compiled where the source tree may not exist.
+set(HJB_RTC_HEADERS detail/stage.hpp detail/operations.hpp)
+set(HJB_RTC_HEADER_STRINGS "")
+foreach(header ${HJB_RTC_HEADERS})
+    file(READ ${PROJECT_SOURCE_DIR}/src/${header} text)
+    string(APPEND HJB_RTC_HEADER_STRINGS "    {\"${header}\", R\"hjb(${text})hjb\"},\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/${header})
+endforeach()
+configure_file(cmake/device_headers.hpp.in ${PROJECT_BINARY_DIR}/src/detail/device_headers.hpp @ONLY)
 
 add_library(hjb STATIC
     src/core/grid.cpp
@@ -46,7 +58,29 @@ add_library(hjb STATIC
     src/io/npy_writer.cpp
     src/level_set/shapes.cpp
     src/detail/obstacle_term.cpp
+    src/detail/rtc.cpp
     src/detail/validate.cpp
+    src/model/expr.cpp
+    src/model/tape.cpp
+    src/model/algebra.cpp
+    src/model/game.cpp
+    src/model/model.cpp
+    src/model/problem.cpp
+    src/model/question.cpp
+    src/model/nodes.cpp
+    src/model/kernel_source.cpp
+    src/model/host_backend.cpp
+    src/model/gpu_backend.cpp
+    src/model/solver.cpp
+    src/model/reduction.cpp
+    src/model/symmetry.cpp
+    src/model/lift.cpp
+    src/model/decomposition.cpp
+    src/model/combined_answer.cpp
+    src/model/solution.cpp
+    src/model/closest_input.cpp
+    src/model/filter.cpp
+    src/model/audit.cpp
     src/solver_gpu.cu
     src/solver_gpu_3d.cu
     src/solver_gpu_4d.cu
@@ -59,7 +93,8 @@ target_include_directories(hjb
         $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
-        ${PROJECT_SOURCE_DIR}/src)
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_BINARY_DIR}/src)
 # The solver headers declare the solvers only when HJB_USE_CUDA is defined, so
 # it is part of the public interface.
 target_compile_definitions(hjb PUBLIC HJB_USE_CUDA)
@@ -67,14 +102,15 @@ target_compile_definitions(hjb PUBLIC HJB_USE_CUDA)
 # build type. --use_fast_math changes results, so Debug keeps it. For debugging
 # inside kernels, configure with -DCMAKE_CUDA_FLAGS=-G as well.
 target_compile_options(hjb PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-O3 -DNDEBUG>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>)
 if(HJB_PE4D_GLOBAL_LF)
     target_compile_definitions(hjb PRIVATE HJB_PE4D_GLOBAL_LF)
 endif()
-target_link_libraries(hjb PUBLIC CUDA::cudart)
+# NVRTC is opened at run time and not linked, see detail/rtc.hpp.
+target_link_libraries(hjb PUBLIC CUDA::cudart PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 set_target_properties(hjb PROPERTIES
     OUTPUT_NAME realtime_hjb
     POSITION_INDEPENDENT_CODE ON

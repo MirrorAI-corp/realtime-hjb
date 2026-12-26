@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace hjb {
@@ -16,9 +17,10 @@ Grid Grid::create(int dim,
                   const std::array<double, kMaxDim>& gmin,
                   const std::array<double, kMaxDim>& gmax,
                   const std::array<int, kMaxDim>& gN,
-                  const std::array<BoundaryType, kMaxDim>& gbdry) {
+                  const std::array<BoundaryType, kMaxDim>& gbdry,
+                  bool fill_xs) {
     if (dim < 1 || dim > kMaxDim)
-        throw std::invalid_argument("Grid::create: dim must be between 1 and 4");
+        throw std::invalid_argument("Grid::create: dim must be between 1 and " + std::to_string(kMaxDim));
     long long total = 1;
     for (int d = 0; d < dim; d++) {
         if (!std::isfinite(gmin[d]) || !std::isfinite(gmax[d]) || !(gmin[d] < gmax[d]) ||
@@ -28,7 +30,7 @@ Grid Grid::create(int dim,
             throw std::invalid_argument("Grid::create: need at least 2 points in every dimension");
         total *= gN[d];
         if (total > INT_MAX)
-            throw std::invalid_argument("Grid::create: more than 2^31 - 1 grid points");
+            throw std::invalid_argument("Grid::create: more than 2^31 - 1 grid points; use fewer per dimension");
     }
 
     Grid g;
@@ -56,6 +58,8 @@ Grid Grid::create(int dim,
     }
     g.total_points = static_cast<int>(total);
 
+    if (dim > 4 || !fill_xs) return g;   // see the comment at Grid::xs
+
     // Coordinate arrays: xs[d] repeats a block in which each coordinate of
     // dimension d fills `run` consecutive entries.
     g.xs.resize(dim);
@@ -74,6 +78,18 @@ Grid Grid::create(int dim,
             g.xs[d].insert(g.xs[d].end(), block.begin(), block.end());
     }
 
+    return g;
+}
+
+Grid Grid::withoutXs() const {
+    Grid g;
+    g.dim = dim;
+    g.N = N;
+    g.dx = dx;
+    g.min = min;
+    g.max = max;
+    g.bdry = bdry;
+    g.total_points = total_points;
     return g;
 }
 

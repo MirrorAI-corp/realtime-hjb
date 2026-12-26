@@ -1,14 +1,30 @@
 # Concepts
 
+The library has two interfaces: `hjb::Solver` for [systems written as
+formulas](systems.md), and [five functions](solvers.md) for five fixed systems, which
+take arrays. Both solve the same equation with the same scheme. This page explains what
+the results mean. Where the two differ, it says so.
+
 ## Value function and target
 
-A solve starts from a function V0 on the grid that is negative exactly on the
-target set and positive outside it. The signed distance to the target is the
-usual choice, because the scheme is most accurate when |grad V| is close to 1.
-Keep V0 near that, in the units of the grid:
+A solve starts from a function V0 that is negative exactly on the target set, zero at
+its edge and positive outside it. For an avoid problem the "target" is the unsafe set.
+The solver evolves V under the Hamilton-Jacobi-Isaacs equation of the system. After a
+horizon T, the set {V <= 0} has grown to contain every state from which the target can
+be reached within T, or from which the unsafe set cannot be avoided for so long. Only
+the sign of V and its zero level set have a direct meaning; the magnitude is a
+distance-like quantity that the scheme needs.
 
-- A V0 with the right sign but another scale moves the result slightly. On Air3D
-  at 51^3, V0 divided by 1000 gives 11267 cells in the tube instead of 11197.
+The signed distance to the target is the usual choice for V0.
+
+**With the five functions, give V0 a slope of about 1** where it crosses zero, in the
+units of the grid. Their scheme is most accurate there:
+
+- A V0 with the right sign but another scale moves the result. On Air3D at 51^3, the
+  tube has 11197 cells with slope 1, 11213 with 0.01 and 11267 with 0.001. Arrival times
+  of a double integrator move by up to 0.033 and 0.056 s, on a grid of 121 x 121 points
+  over 6 s. Depths in V suffer most: at 0.001, a value that should be -0.3 fell to
+  -0.86, in the units of V0.
 - V0 must not jump. The scheme undershoots beside a jump, and where that makes V
   negative the cell acts as a target. A distance joined to a mark such as 1e6 for
   "far away" added 1731 cells to a tube of 3841 in one problem at 101^2, without any
@@ -21,12 +37,26 @@ Keep V0 near that, in the units of the grid:
 - Beyond |grad V| of about 1e17 in FP32 or 1e33 in FP64 the scheme overflows, and
   the solve throws `hjb::SolveError`.
 
-The solver evolves V under the Hamilton-Jacobi-Isaacs equation of the chosen
-system. After a horizon T, the set {V <= 0} has grown (or, in an avoidance
-game, the unsafe set has grown) to contain every state from which the target
-can be reached within T. Only the sign of V and its zero level set have a
-direct meaning; the magnitude is a distance-like quantity that the scheme
-needs.
+`hjb::Solver` measures the slope of the set at its edge and adapts the scheme. The same
+Air3D problem with the set's formula multiplied by factors from 1e-6 to 1e6 changed no
+cell, in FP32 and in FP64.
+
+## Questions and signs
+
+| Question | V starts as | Control and disturbance | Good for the control |
+|---|---|---|---|
+| reach a target | target, negative inside | control minimizes V, disturbance maximizes it | V <= 0 |
+| avoid an unsafe set | unsafe set, negative inside | control maximizes, disturbance minimizes | V > 0 |
+| stay in an allowed set | allowed set, negative inside | control minimizes, disturbance maximizes | V <= 0 |
+| worst value of an error | the error | control minimizes, disturbance maximizes | small V |
+
+An answer of `hjb::Solver` has a verdict, so that nobody has to remember the sign:
+`Guaranteed` always means that the control meets its goal. Of the five functions, four
+are reach problems and Air3D is an avoid problem.
+
+Both players may react to the state at every moment. Because the rates are linear in
+every input and no input of one player is multiplied with one of the other, it does not
+matter who decides first (Isaacs' condition).
 
 ## Time convention
 
@@ -40,23 +70,46 @@ of grad V . f for a reach problem, and with min and max exchanged for an avoid
 problem. The Hamiltonians in the headers and in [Solvers](solvers.md) use this
 sign.
 
-## Tube or set: restrictUpdate
+## Tubes and sets
 
-With `restrictUpdate = true` (the default) the solver applies
-V <- min(V_new, V_old) after every time step, so V never increases. The result
-is the backward reachable tube: states that reach the target at any time up to
-tMax. With `restrictUpdate = false` the result is the backward reachable set:
-states that are in the target at exactly tMax.
+- The **tube** contains the states that reach the target at any time within the
+  horizon. For safety, use the tube: outside the tube of the unsafe set, a state is safe
+  for the whole horizon, up to the error of the grid.
+- The **set** contains the states that are in the target exactly at the end of the
+  horizon.
 
-For safety, use the tube. A state outside the tube of the unsafe set is safe
-for the whole horizon, up to the error of the grid. Allow for that error with a
-margin: treat V <= margin as unsafe, not V <= 0, for example with half a grid
-spacing when V0 is a distance.
+A tube needs a rule after every time step, and the two interfaces have different ones:
+
+| | Tube | Set |
+|---|---|---|
+| `hjb::Solver` | the default: V <- min(l, V), with the formula l of the target at that time | `Problem::atTheEndOnly()` |
+| the five functions | `restrictUpdate = true`, the default: V <- min(V_new, V_old) | `restrictUpdate = false` |
+
+For `stay` and `worst` the first rule is V <- max(l, V): the worst moment counts. An
+obstacle g adds V <- max(g, V), in `hjb::Solver` after every stage of the Runge-Kutta
+scheme and not only after the step.
+
+If nothing changes over time, both rules for a tube have the same exact solution, and V
+never increases with the horizon (for `stay` and `worst` it never decreases): more time
+never hurts who wants to reach something. If the target or the rates change over time,
+that is not true. A place from which one can still catch a target 5 s before the end can
+be a bad place to be in 10 s before the end, for example because a current carries the
+vehicle away before the target comes. The rule with V_old would keep the outdated value.
+So the general solver does not have it, and the five functions take no data that change
+over time.
+
+Allow for the error of the grid with a margin: treat V <= margin as unsafe, not V <= 0,
+for example with half a grid spacing when V0 is a distance. `verdict()` does this by
+itself, with half a grid step times the slope of V there.
 
 ## Control and disturbance
 
-Each solver's Hamiltonian fixes which input is the control and which is the
-disturbance, and what each one wants:
+With `hjb::Solver`, you say which input belongs to whom. An input w with the limit r
+enters the rates as B(x) w. With s = B^T grad V, its best value is r s / |s| for the
+player who maximizes V, and -r s / |s| for the other. `inputs()` returns it. Where s is
+zero, V does not say what is best.
+
+The Hamiltonian of each of the five functions fixes the roles:
 
 - **Reach problems** (holonomic, double integrator, drifter, 4D pursuer): the
   control drives the state into the target and the disturbance resists. The
@@ -65,16 +118,21 @@ disturbance, and what each one wants:
   stay out and the disturbance tries to push in. The tube is where the
   disturbance can force entry, so the complement of the tube is the safe set.
 
-[Solvers](solvers.md) lists the roles for every solver.
+[Solvers](solvers.md) lists the roles for every function.
 
 ## Time-to-reach
 
-With `computeTTR = true`, `SolveResult::ttr` holds, for every cell, the first
-time V becomes non-positive there: the minimum time to reach the target from
-that state under the worst-case disturbance. Cells that are not reached within
-tMax hold +infinity (`hjb::kInfinity`). Cells inside the target hold 0, unless an
-obstacle covers them: those hold +infinity. A cell has a finite time exactly
-where V <= 0 at the end of a tube solve.
+`arrival()` of a reach problem, and `SolveResult::ttr` with `computeTTR = true`, hold
+for every state the first time V becomes non-positive there: the minimum time to reach
+the target from that state under the worst-case disturbance. Cells that are not reached
+within tMax hold +infinity (`hjb::kInfinity`). Cells inside the target hold 0, unless
+an obstacle covers them: those hold +infinity. A cell has a finite time exactly where V
+<= 0 at the end of a tube solve.
+
+If the data change over time, that time has another meaning. V is then counted from the
+end of the horizon backwards, and its first crossing says how long before the end one
+has to leave at the latest. `arrivalKind()` tells the two apart. [When do I arrive if I
+leave now?](systems.md#when-do-i-arrive-if-i-leave-now) has the way to the earliest arrival.
 
 The TTR map answers "how long until..." questions directly. For example,
 `examples/time_to_reach_2d.cpp` gives 0.435 time units to reach a target 0.5
@@ -83,9 +141,17 @@ and 1.4286).
 
 ## Reading a result at a state
 
-The result arrays hold one value per grid point. `hjb/query.hpp` reads them at
-any state, by linear interpolation:
+An answer of `hjb::Solver` has its own questions, see [Read the
+answer](systems.md#read-the-answer). The five functions return arrays with one value
+per grid point. `hjb/query.hpp` reads them at any state, by linear interpolation:
 
+<!-- cpp
+const hjb::Grid grid = hjb::Grid::create(2, {-1, -1}, {1, 1}, {51, 51}, {hjb::BoundaryType::Extrapolate, hjb::BoundaryType::Extrapolate});
+hjb::SolveOptions opts;
+opts.accuracy = hjb::AccuracyLevel::VeryHigh;
+opts.tMax = 0.5;
+const hjb::SolveResult result = hjb::gpu::solveGPU_HolonomicL2(grid, hjb::shapeSphere(grid, {0, 0}, 0.2), opts, 1.0);
+-->
 ```cpp
 const std::array<double, hjb::kMaxDim> state{0.3, 0.4};   // measured state
 if (hjb::contains(grid, state)) {
@@ -94,6 +160,9 @@ if (hjb::contains(grid, state)) {
     // V <= margin: inside the set. p: grad V, which gives the optimal inputs.
 }
 ```
+<!-- cpp more
+check(std::fabs(hjb::valueAt(grid, result.final_data, state) + 0.2) < 0.03 && std::fabs(hjb::gradientAt(grid, result.ttr, state)[1] - 0.8) < 0.05);
+-->
 
 [Solvers](solvers.md) gives the optimal inputs as functions of p = grad V. In an
 avoid problem, take p from `final_data`. In a reach problem, take it from `ttr`:
@@ -125,6 +194,13 @@ The solver computes the time *from* each cell *to* the initial sets. "Which agen
 gets here first" asks for the opposite direction, so it needs the **negated
 flow**:
 
+<!-- cpp
+const hjb::Grid grid = hjb::Grid::create(2, {0, 0}, {1000, 1000}, {101, 101}, {hjb::BoundaryType::ExtrapolateClamped, hjb::BoundaryType::ExtrapolateClamped});
+const int K = 2;
+const double x[] = {200, 800}, y[] = {500, 500}, speed = 20, horizon = 200;
+hjb::ArrayND wind_x(grid), wind_y(grid);
+wind_x.fill(12);
+-->
 ```cpp
 // K agents at (x[k], y[k]), all with the same speed, in the wind (wind_x, wind_y).
 const double r = std::max(grid.dx[0], grid.dx[1]);   // each start disk holds a grid point
@@ -152,6 +228,9 @@ const hjb::SolveResult result = hjb::gpu::solveGPU_Drifter(
     grid, v0, opts, flow_x, flow_y, /*a_max=*/speed, /*b_max=*/0.0);
 // result.labels[i]: the agent that reaches cell i first, after result.ttr[i].
 ```
+<!-- cpp more
+check(result.labels[grid.flatIndex2D(65, 50)] == 0 && result.labels[grid.flatIndex2D(75, 50)] == 1);   // the wind helps the first one
+-->
 
 The sign matters: for six drones at 20 m/s in a wind of 12 m/s, this code gives
 0.2 % of the cells to the wrong drone, and 59 % without the minus.
@@ -175,9 +254,16 @@ gave 0.1 to 3.3 %.
 
 ## Obstacles and reach-avoid
 
-`opts.obstacles` and `opts.target_sdf` constrain V cell by cell. The solver applies
-them to V0, to the starting values of the TTR and after every time step, in this
-order:
+With `hjb::Solver`, an obstacle is a formula too:
+`reach(m, target).keepOut(obstacle)`, negative inside. It is refused if it is too thin
+for the grid, may move, and needs none of the advice on units and masks below; see
+[Limits and pitfalls](systems.md#limits-and-pitfalls). In 40 random floor plans on an
+81 x 81 grid, no state was reported as reached that a grid four times finer did not
+reach.
+
+The rest of this section is about the five functions. `opts.obstacles` and
+`opts.target_sdf` constrain V cell by cell. The solver applies them to V0, to the
+starting values of the TTR and after every time step, in this order:
 
 V <- max(obstacles, min(target_sdf, V))
 
@@ -189,6 +275,10 @@ are masks, which only say whether a cell is blocked. The two have different type
 that one cannot be passed for the other by accident. Convert a map once and keep the
 result:
 
+<!-- cpp
+const hjb::Grid grid = hjb::Grid::create(2, {-1, -1}, {1, 1}, {51, 51}, {hjb::BoundaryType::ExtrapolateClamped, hjb::BoundaryType::ExtrapolateClamped});
+hjb::SolveOptions opts;
+-->
 ```cpp
 const hjb::ArrayND wall = hjb::shapeRectangle(grid, {-0.1, -0.5}, {0.1, 0.5});
 std::vector<bool> blocked(grid.total_points);
@@ -197,6 +287,9 @@ for (int i = 0; i < grid.total_points; ++i) blocked[i] = wall[i] < 0;
 const hjb::ObstacleDistance map = hjb::obstacleDistance(grid, hjb::ObstacleMask(blocked));
 opts.obstacles = map;   // for every solve on this grid
 ```
+<!-- cpp more
+check(map.values()[grid.flatIndex2D(25, 25)] > 0);
+-->
 
 The result fits every V0 on the same grid, also one in other units. For another grid
 the solvers reject it.
@@ -245,25 +338,33 @@ and the TTR mean something: V there can be as low as the obstacle is high in the
 which for a thin wall is a fraction of a cell. A margin such as V <= half a cell then
 counts everything behind the wall as inside the set.
 
-WENO5 can let the front through an obstacle, and then cells that cannot reach the
-target are reported as reached. The table counts the runs in which this happened,
-with a target sealed off by a wall on a 101^2 grid, random flows that vary in
-space, and a horizon of one and a half crossings of the domain:
+WENO5 alone lets the front through obstacles. It lowers a V that is flat between walls a
+little at every corner, and after a few crossings a closed room counts as reached. So
+V stays above the obstacle in every stage of a step, and where a cell is blocked, no value
+above 0 falls below all of those around it. This is what the rule does in cells that cannot
+reach the target:
 
-| Wall thickness | Flow components up to 0.8 of the vehicle's speed | Up to 3 times the vehicle's speed |
+| Test with WENO5 | Without the rule | With it |
 |---|---|---|
-| 1 cell | 762 of 800 | 366 of 400 |
-| 2 cells | 33 of 800 | 73 of 400 |
-| 3 cells | 6 of 800 | 51 of 400 |
-| 4 cells | 3 of 800 | 45 of 400 |
-| 8 cells | 4 of 800 | 25 of 400 |
+| Closed rooms at an angle, half sides of 4 to 9 cells, walls 2 / 4 / 6 / 8 cells thick, 6 crossings of the domain | 54 / 41 / 35 / 30 of 60 leak | 0 of 60 each |
+| The same with walls 1 / 1.5 / 3 cells thick | | 0 of 60 each |
+| Ring of 1, 2, 3, 4 or 8 cells around the target, flow components up to 0.8 of the vehicle's speed | 203 of 1000 leak | 0 of 1000 |
+| The same, up to 3 times the vehicle's speed | 297 of 1000 leak | 0 of 1000 |
 
-- Make obstacles at least 4 cells thick.
-- In strong, non-uniform flow thickness is not enough. The leak is a property of
-  the scheme: hj_reachability's WENO5 leaks in the same way in the case we
-  compared. The first-order scheme (`AccuracyLevel::Low`) did not leak in any
-  of 5600 such runs, not even through one-cell walls. Where it matters that an
-  area stays unreachable, solve with `Low` as well and compare.
+`AccuracyLevel::Low` needs no rule: its values never fall below all of those around them.
+
+- An obstacle holds if it has a blocked cell on every grid line that crosses it.
+- The edge of the region behind an obstacle is only known to about a cell, and in a flow
+  the error adds up along the way. With a doorway in the ring, this share of the cells was
+  reported as reached and is not on a grid four times as fine:
+
+  | Wall thickness | 1 cell | 2 cells | 3 cells | 4 cells | 8 cells |
+  |---|---|---|---|---|---|
+  | Flow up to 0.8 of the speed | 0.54 % | 0.04 % | 0.006 % | 0.005 % | 0 % |
+  | Up to 3 times the speed | 3.4 % | 0.14 % | 0.06 % | 0.02 % | 0.8 % |
+
+  Another 0.1 to 1.8 % can be reached but were not reported. So make obstacles two cells
+  thick or more, and use a finer grid where the edge matters.
 - An obstacle that covers a target must extend beyond it, by a margin that grows
   with the resolution. For the double integrator, one cell was enough at 101^2;
   401^2 needed two and 801^2 three. If the obstacle covers the whole target, leave
@@ -300,25 +401,30 @@ We saw this in two situations:
   without any target, the first cells were reported as reached after 3 to 8
   crossings in 9 of 27 cases.
 
-`BoundaryType::ExtrapolateClamped` does the same, except that a positive V that
-falls towards the edge stays constant beyond it. None of these problems occurred
-with it. Use it whenever there are obstacles, and on long horizons. Its limit is
-the opposite error: it can miss states near the edge whose best route leaves the
-grid. In 40 random problems without obstacles it missed 8 of 7600 reached cells on
-average, `Extrapolate` 2, but `Extrapolate` also reported 42 cells too many, the
-clamped rule 0.1. In an avoid problem a missed state is an unsafe one, so there
-keep the tube away from the edge and do not rely on either rule.
+`BoundaryType::ExtrapolateClamped`, which `gridFor()` uses, does the same, except that
+a positive V that falls towards the edge stays constant beyond it. None of these
+problems occurred with it. Use it whenever there are obstacles, and on long horizons.
+Its limit is the opposite error: it can miss states near the edge whose best route
+leaves the grid. In 40 random problems without obstacles it missed 8 of 7600 reached
+cells on average, `Extrapolate` 2, but `Extrapolate` also reported 42 cells too many,
+the clamped rule 0.1. In an avoid problem a missed state is an unsafe one, so there keep
+the tube away from the edge and do not rely on either rule.
 
 Neither rule helps when the flow carries vehicles out of the grid through a target
 that lies across the edge. V is negative at the edge then, and both rules continue
 the target beyond it. Keep targets inside the grid.
 
+[Your own system](systems.md) has one more rule with `ExtrapolateClamped`: in a reach
+problem V never falls beyond the edge, so that a target ends there, and the control gains
+nothing from a move over the edge.
+
 ## Accuracy and precision
 
-**Set `accuracy` and `precision` yourself.** The defaults are `Low` and `FP64`, a
-pair that is rarely what you want. `VeryHigh` with `FP32` costs about the same
-(3.9 ms against 4.9 ms for the constant-wind drifter at 200^2 on an RTX 4000 Ada)
-and is far more accurate.
+`hjb::Solver` uses `VeryHigh` and `FP32` unless `SolverOptions` says otherwise.
+**With the five functions, set `accuracy` and `precision` yourself.** The defaults
+there are `Low` and `FP64`, a pair that is rarely what you want. `VeryHigh` with
+`FP32` costs about the same (3.9 ms against 4.9 ms for the constant-wind drifter at
+200^2 on an RTX 4000 Ada) and is far more accurate.
 
 `AccuracyLevel::VeryHigh` selects fifth-order WENO with third-order TVD
 Runge-Kutta, the scheme used for all verification results. `Low` selects
@@ -334,9 +440,9 @@ missing was:
 | 101^2 | 6 to 9 % | at most 0.3 % |
 | 200^2 | 3 to 4 % | none |
 
-That errs on the safe side when you ask whether a vehicle can reach its goal, and
-on the unsafe side when the set describes where a hazard can spread. The option
-applies to the holonomic and drifter solvers; the others always use the
+That errs on the safe side when you ask whether a vehicle can reach its goal, and on the
+unsafe side when the set describes where a hazard can spread. Of the five functions, the
+option applies to the holonomic and drifter solvers; the others always use the
 high-order scheme.
 
 `Precision::FP32` runs the whole solve in single precision. On consumer and
@@ -348,9 +454,12 @@ always run in FP64.
 
 ## Time step
 
-The solvers choose dt from the CFL condition with
-`SolveOptions::factorCFL` (default 0.75, at most 1), using a bound on |dH/dp| for
-each dimension. The bound depends only on the system parameters, the flow field
-and the grid, so dt is computed once per solve, and the time loop needs no
-per-step reduction or host synchronization. The last step is shortened to end at
-tMax exactly.
+The solvers choose dt from the CFL condition with `factorCFL` (default 0.75, at most
+1), using a bound on |dH/dp| for each dimension. The bound depends only on the rates,
+the limits of the inputs and the grid, so dt is computed once per solve, and the time
+loop needs no per-step reduction or host synchronization. The last step is shortened to
+end at the horizon exactly.
+
+`hjb::Solver` derives the bound from the formulas and takes its largest value over the
+grid, and over the horizon if they change over time. So one fast corner of the grid sets
+the step for all of it. `report()` names the state that costs most.

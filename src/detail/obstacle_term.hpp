@@ -45,6 +45,9 @@ public:
     /// The values to solve with; empty if there is no obstacle.
     const std::vector<double>& values() const { return distance_.empty() ? obstacle_ : distance_; }
 
+    /// True if at least one cell is blocked.
+    bool blocks() const { return blocks_; }
+
     /// The V0 to solve with.
     const std::vector<double>& initialData() const { return smoothed_v0_.empty() ? v0_ : smoothed_v0_; }
 
@@ -92,7 +95,7 @@ private:
     const std::vector<double>& obstacle_;  // its values
     std::vector<double> distance_, smoothed_v0_;
     double height_ = kInfinity;
-    bool at_start_, never_grows_;
+    bool at_start_, never_grows_, blocks_ = false;
 };
 
 /// A message on stderr the first time it is called, from any thread.

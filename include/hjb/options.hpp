@@ -16,7 +16,8 @@ namespace hjb {
 /// Label value for cells that no agent reaches (see SolveOptions::initial_labels).
 constexpr std::uint16_t kVoronoiLabelInvalid = 0xFFFF;
 
-/// Options for one solve. Every solver reads tMax, factorCFL, computeTTR and
+/// Options for one solve with one of the five functions; those of hjb::Solver are
+/// SolverOptions, with other defaults. Every solver reads tMax, factorCFL, computeTTR and
 /// restrictUpdate; docs/solvers.md lists which of the other fields each
 /// solver uses. Values a solver cannot use throw std::invalid_argument, see
 /// error.hpp.
@@ -86,7 +87,7 @@ struct SolveOptions {
     ///
     /// A blocked cell is never in the set {V <= 0}. Where that set is the unsafe one,
     /// as in Air3D, this reports the cell as safe. See "Obstacles and reach-avoid" in
-    /// docs/concepts.md. Make obstacles at least 4 cells thick and use
+    /// docs/concepts.md. Make obstacles at least 2 cells thick and use
     /// BoundaryType::ExtrapolateClamped with them.
     std::variant<ObstacleDistance, ObstacleMask> obstacles;
 
@@ -149,9 +150,8 @@ struct SolveResult {
     ///
     /// kVoronoiLabelInvalid where no agent is reached: the cell is not reached
     /// within tMax (ttr is +inf), or is reached from something else than an
-    /// agent's set (ttr is finite). That can be a target_sdf without a label,
-    /// linear extrapolation at the edge of the grid (see BoundaryType), or a
-    /// front that seeped through an obstacle a few cells thick.
+    /// agent's set (ttr is finite). That can be a target_sdf without a label or
+    /// linear extrapolation at the edge of the grid (see BoundaryType).
     std::vector<std::uint16_t> labels;
 };
 

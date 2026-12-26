@@ -424,3 +424,29 @@ HJB_TEST(runtime_without_ttr) {
         }
     }
 }
+
+// A plan with two parts that are solved twice each, the second time for an upper bound: nothing is compiled or allocated
+// in a solve, also after new values.
+HJB_TEST(plan_solver_allocates_and_compiles_only_when_it_is_made) {
+    hjb::Model m;
+    const hjb::Expr x = m.state("x"), y = m.state("y"), half = m.parameter("half", 1.0);
+    m.rate(x, m.control("ux", hjb::Interval{-1, 1}) - 0.5);
+    m.rate(y, m.control("uy", hjb::Interval{-1, 1}) - 0.7);
+    const hjb::Plan plan = hjb::decompose(avoid(m, max(abs(x) - half, abs(y) - 0.5)));
+    std::vector<hjb::Grid> grids;
+    for (const hjb::Leaf& l : plan.leaves()) grids.push_back(hjb::gridFor(l.problem().model(), {{-3, 3, 61}}));
+    const long before = liveAllocations(), libraries = liveLibraries();
+    {
+        hjb::SolverOptions o;
+        o.keep = {0.0, 0.4};
+        hjb::PlanSolver solver(plan, grids, o);
+        const long made = allocationsEver(), live = liveAllocations(), kernels = liveLibraries();
+        CHECK(plan.leaves().size() == 2 && kernels > libraries && live > before, "%ld libraries for two parts", kernels - libraries);
+        for (int k = 0; k < 3; ++k) {
+            solver.set(half, 1.0 + 0.1 * k);
+            solver.solve(0.8);
+        }
+        CHECK(allocationsEver() == made && liveAllocations() == live && liveLibraries() == kernels, "%ld allocations and libraries in the solves", allocationsEver() - made);
+    }
+    CHECK(liveAllocations() == before && liveLibraries() == libraries, "nothing is left behind");
+}

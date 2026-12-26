@@ -19,6 +19,8 @@ it or adds you as a collaborator for it. A pull request must:
 - build with `cmake --build build` and pass `ctest --test-dir build` on a GPU
   (CI has no GPU and runs only the host tests, `ctest --test-dir build -L host`);
 - add a test for new behavior, against a closed-form solution where there is one;
+- keep the code in the documentation correct: `ctest --test-dir build -R docs` compiles
+  and runs it (`tests/docs_code.py` explains how);
 - carry the SPDX license header on new files;
 - be signed off under the [Developer Certificate of Origin](https://developercertificate.org/)
   (`git commit -s`).

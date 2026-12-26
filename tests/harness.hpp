@@ -11,7 +11,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <functional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -56,6 +58,35 @@ bool rejects(Fn&& fn, const std::string& part) {
     } catch (...) { return false; }
     return false;
 }
+
+/// Uniform random numbers, the same in every run.
+struct Random {
+    std::mt19937_64 engine;
+    explicit Random(std::uint64_t seed) : engine(seed) {}
+    double operator()(double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(engine); }
+    int below(int n) { return int(engine() % std::uint64_t(n)); }
+    double normal() { return std::normal_distribution<double>()(engine); }
+    std::vector<double> vector(int n, double lo, double hi) {
+        std::vector<double> v(static_cast<std::size_t>(n));
+        for (double& x : v) x = (*this)(lo, hi);
+        return v;
+    }
+};
+
+inline bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+inline const char* name(hjb::Verdict v) {
+    const char* names[] = {"Guaranteed", "NotGuaranteed", "Undecided", "OutsideGrid"};
+    return names[int(v)];
+}
+
+/// Whether all inputs of a player have a clear preference.
+inline bool areClear(const hjb::InputValues& inputs, const hjb::BestInputs& best) {
+    for (const auto& i : inputs) if (!best.clear.at(i.first)) return false;
+    return true;
+}
+inline bool controlClear(const hjb::BestInputs& best) { return areClear(best.control, best); }
+inline bool disturbanceClear(const hjb::BestInputs& best) { return areClear(best.disturbance, best); }
 
 inline int cellsInside(const hjb::ArrayND& v) {
     int n = 0;

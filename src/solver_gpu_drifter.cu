@@ -13,10 +13,7 @@
 /// time-to-reach field, and copies the label found there.
 
 #include "hjb/solver_gpu_drifter.hpp"
-#include "detail/runtime.cuh"
-#include "detail/validate.hpp"
-#include "detail/obstacle_term.hpp"
-#include "detail/weno5.cuh"
+#include "detail/engine.cuh"
 
 #include <cuda_runtime.h>
 
@@ -31,25 +28,34 @@ namespace gpu {
 
 namespace {
 
-// ------------------------------------------------------------------
-// Launch shape
-// ------------------------------------------------------------------
-
-struct Launch2D {
-    dim3 grid, block;
+/// The value function's system.
+template <typename T>
+struct Drift : SystemDefaults<T, 2, kContinued> {
+    const T *flow_x, *flow_y;
+    T c;   // a_max - b_max
+    HJB_HD T rhs(const GridView<T, 2>&, const Cell<2>& cell, T, const T dc[2], const T hj[2]) const {
+        const T wx = flow_x[cell.idx], wy = flow_y[cell.idx];
+        return wx * dc[0] + wy * dc[1] - c * sqrt(dc[0] * dc[0] + dc[1] * dc[1])
+             + (fabs(wx) + fabs(c)) * hj[0] + (fabs(wy) + fabs(c)) * hj[1];
+    }
 };
 
-/// Blocks of 8 x 16 cells: a block then shares most of its stencil, and its
-/// traces run side by side.
-inline Launch2D tiles(int Nx, int Ny) {
-    // gridDim.y is limited to 65535. Longer axes use rows of cells.
+/// What the label kernels need.
+template <typename T>
+struct Drifter {
+    int Nx, Ny, bdry0, bdry1;
+    T inv_dx0, inv_dx1;
+    T c;
+    const T *flow_x, *flow_y;
+    const double* ttr;
+};
+
+/// Blocks of 8 x 16 cells, so that neighbouring traces run side by side. Longer
+/// axes than gridDim.y allows use rows of cells.
+inline LaunchShape tiles(int Nx, int Ny) {
     if (blocksFor(Nx, 8) > 65535) return {dim3(blocksFor(Nx * Ny, 128)), dim3(128)};
     return {dim3(blocksFor(Ny, 16), blocksFor(Nx, 8)), dim3(16, 8)};
 }
-
-/// Blocks of 128 consecutive cells, the faster shape when FP64 arithmetic
-/// rather than memory limits the kernel: no thread is idle at the grid edges.
-inline Launch2D rows(int Nx, int Ny) { return {dim3(blocksFor(Nx * Ny, 128)), dim3(128)}; }
 
 /// Cell (i, j) of the calling thread for either shape; false if it has none.
 __device__ __forceinline__ bool threadCell(int Nx, int Ny, int& i, int& j) {
@@ -62,61 +68,6 @@ __device__ __forceinline__ bool threadCell(int Nx, int Ny, int& i, int& j) {
     i = idx / Ny;
     j = idx - i * Ny;
     return idx < Nx * Ny;
-}
-
-// ------------------------------------------------------------------
-// Value function
-// ------------------------------------------------------------------
-
-/// Everything a stage needs that does not change during the solve.
-template <typename T>
-struct Drifter {
-    int Nx, Ny, bdry0, bdry1;
-    T inv_dx0, inv_dx1;
-    T c;                          // a_max - b_max
-    const T *flow_x, *flow_y;
-    const T *obstacle, *target;   // null if unused
-    double* ttr;                  // null if unused
-    int restrict_update;
-};
-
-/// One stage. ORDER 5: WENO5 with SSP-RK3 (stages 1 to 3), stage 3 may write
-/// in place. ORDER 1: first-order upwind with forward Euler (stage 1), which
-/// needs out != src.
-template <typename T, int ORDER, int STAGE>
-__global__ void drifter_stage_kernel(Drifter<T> d, const T* __restrict__ src, const T* vold, T* out,
-                                     T dt, double t_now) {
-    int i, j;
-    if (!threadCell(d.Nx, d.Ny, i, j)) return;
-    const int idx = i * d.Ny + j;
-    const T center = src[idx];
-
-    T dc0, hj0, dc1, hj1;   // central derivative and half jump of each axis
-    if (ORDER == 5) {
-        weno5_axis_cj<T>(src, i, d.Nx, j,        d.Ny, d.bdry0, d.inv_dx0, dc0, hj0);
-        weno5_axis_cj<T>(src, j, d.Ny, i * d.Ny, 1,    d.bdry1, d.inv_dx1, dc1, hj1);
-    } else {
-        const T xm = fetchB<T>(src, i - 1, d.Nx, j,        d.Ny, d.bdry0);
-        const T xp = fetchB<T>(src, i + 1, d.Nx, j,        d.Ny, d.bdry0);
-        const T ym = fetchB<T>(src, j - 1, d.Ny, i * d.Ny, 1,    d.bdry1);
-        const T yp = fetchB<T>(src, j + 1, d.Ny, i * d.Ny, 1,    d.bdry1);
-        dc0 = T(0.5) * d.inv_dx0 * (xp - xm);
-        dc1 = T(0.5) * d.inv_dx1 * (yp - ym);
-        hj0 = T(0.5) * d.inv_dx0 * ((xp - center) - (center - xm));
-        hj1 = T(0.5) * d.inv_dx1 * ((yp - center) - (center - ym));
-    }
-
-    const T wx = d.flow_x[idx], wy = d.flow_y[idx];
-    const T rhs = wx * dc0 + wy * dc1 - d.c * sqrt(dc0 * dc0 + dc1 * dc1)
-                + (fabs(wx) + fabs(d.c)) * hj0 + (fabs(wy) + fabs(d.c)) * hj1;
-
-    if (ORDER == 5) {
-        rk3_stage_write<T, STAGE>(idx, center, rhs, dt, vold, out,
-                                  d.obstacle, d.target, d.ttr, d.restrict_update, t_now);
-    } else {
-        out[idx] = finish_step<T>(idx, center + dt * rhs, center, double(dt),
-                                  d.obstacle, d.target, d.ttr, d.restrict_update, t_now);
-    }
 }
 
 // ------------------------------------------------------------------
@@ -346,57 +297,37 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
     Session s;
     const detail::ObstacleTerm term(grid, initial_data, opts);
     T* v = s.upload<T>(term.initialData().data(), np);
+    const bool high = opts.accuracy == AccuracyLevel::High || opts.accuracy == AccuracyLevel::VeryHigh;
     T* y1 = s.alloc<T>(np);
-    Drifter<T> d;
-    d.Nx = Nx;
-    d.Ny = Ny;
-    d.bdry0 = boundaryCode(grid.bdry[0]);
-    d.bdry1 = boundaryCode(grid.bdry[1]);
-    d.inv_dx0 = T(1.0 / grid.dx[0]);
-    d.inv_dx1 = T(1.0 / grid.dx[1]);
-    d.c = T(c);
-    d.flow_x = s.upload<T>(flow_x.data(), np);
-    d.flow_y = s.upload<T>(flow_y.data(), np);
+    T* y2 = high ? s.alloc<T>(np) : nullptr;
+    Drift<T> system;
+    system.c = T(c);
+    system.flow_x = s.upload<T>(flow_x.data(), np);
+    system.flow_y = s.upload<T>(flow_y.data(), np);
     T* obstacle = s.uploadOptional<T>(term.values());
-    d.obstacle = obstacle;
-    d.target = s.uploadOptional<T>(opts.target_sdf);
-    d.ttr = (opts.computeTTR || labelled) ? s.alloc<double>(np) : nullptr;
-    d.restrict_update = opts.restrictUpdate ? 1 : 0;
-    s.initState<T>(v, d.ttr, obstacle, d.target, np, term.height());
-
-    const Launch2D shape = sizeof(T) == sizeof(float) ? tiles(Nx, Ny) : rows(Nx, Ny);
-    auto launch = [&](auto kernel, const T* src, const T* vold, T* out, double t, double dt) {
-        kernel<<<shape.grid, shape.block, 0, s.stream()>>>(d, src, vold, out, T(dt), t);
-    };
+    const T* target = s.uploadOptional<T>(opts.target_sdf);
+    double* ttr = (opts.computeTTR || labelled) ? s.alloc<double>(np) : nullptr;
+    s.initState<T>(v, ttr, obstacle, target, np, term.height());
 
     SolveResult r;
-    if (opts.accuracy == AccuracyLevel::High || opts.accuracy == AccuracyLevel::VeryHigh) {
-        T* y2 = s.alloc<T>(np);
-        r.final_time = integrate(s, opts.tMax, dt_max, "drifter_stage_kernel", [&](double t, double dt) {
-            launch(drifter_stage_kernel<T, 5, 1>, v, v, y1, t, dt);
-            launch(drifter_stage_kernel<T, 5, 2>, y1, v, y2, t, dt);
-            launch(drifter_stage_kernel<T, 5, 3>, y2, v, v, t, dt);
-        });
-    } else {
-        r.final_time = integrate(s, opts.tMax, dt_max, "drifter_stage_kernel", [&](double t, double dt) {
-            launch(drifter_stage_kernel<T, 1, 1>, v, v, y1, t, dt);
-            std::swap(v, y1);
-        });
-    }
+    r.final_time = timeLoop(s, gridView<T, 2>(grid), system, high ? 5 : 1, opts, dt_max, v, y1, y2, obstacle, target, ttr, term.blocks(),
+                            [](double, double) {});
 
     std::uint16_t* labels = nullptr;
     if (labelled) {
         const std::uint16_t* initial = s.uploadRaw(opts.initial_labels.data(), np);
         labels = s.alloc<std::uint16_t>(np);
         Heading* heading = s.alloc<Heading>(np);
-        const Launch2D tile = tiles(Nx, Ny);
-        heading_kernel<T><<<tile.grid, tile.block, 0, s.stream()>>>(d, heading);
-        trace_labels_kernel<T><<<tile.grid, tile.block, 0, s.stream()>>>(d, heading, initial, labels, wavespeed);
+        const Drifter<T> d{Nx, Ny, boundaryCode(grid.bdry[0]), boundaryCode(grid.bdry[1]), T(1.0 / grid.dx[0]),
+                           T(1.0 / grid.dx[1]), T(c), system.flow_x, system.flow_y, ttr};
+        const LaunchShape tile = tiles(Nx, Ny);
+        heading_kernel<T><<<tile.blocks, tile.block, 0, s.stream()>>>(d, heading);
+        trace_labels_kernel<T><<<tile.blocks, tile.block, 0, s.stream()>>>(d, heading, initial, labels, wavespeed);
         s.launched("trace_labels_kernel");
     }
     s.downloadValue<T>(r.final_data.hostVec(), v, np);
     term.restore<T>(r.final_data.hostVec());
-    if (opts.computeTTR) s.download<double>(r.ttr.hostVec(), d.ttr, np);
+    if (opts.computeTTR) s.download<double>(r.ttr.hostVec(), ttr, np);
     if (labelled) {
         r.labels.resize(np);
         s.downloadRaw(r.labels.data(), labels, np);

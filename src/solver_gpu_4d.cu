@@ -5,18 +5,15 @@
 /// or double precision:
 ///     dV/dt = H = -v_ego |(p0, p1)| + v_obs |(p2, p3)|
 ///
-/// One kernel per Runge-Kutta stage: WENO5 stencil, Hamiltonian and stage
-/// combine in one launch, with stage 3 writing V in place. |dH/dp| is bounded by
-/// the two speeds, so the time step is computed once on the host.
+/// |dH/dp| is bounded by the two speeds, so the time step is computed once on the
+/// host.
 ///
 /// Walls: the stencil of an axis stops at a masked state and repeats the last
 /// free value, so V has zero slope there and the agent that owns the axis gains
 /// nothing by moving into the wall. No free state ever reads a masked one.
 
 #include "hjb/solver_gpu_4d.hpp"
-#include "detail/runtime.cuh"
-#include "detail/validate.hpp"
-#include "detail/weno5.cuh"
+#include "detail/engine.cuh"
 
 #include <cuda_runtime.h>
 
@@ -32,51 +29,29 @@ namespace gpu {
 
 namespace {
 
-constexpr int kBlock4D = 256;
-
 #ifdef HJB_PE4D_GLOBAL_LF
 constexpr bool kGlobalLaxFriedrichs = true;
 #else
 constexpr bool kGlobalLaxFriedrichs = false;
 #endif
 
-/// Constants of one solve, passed to the kernels by value.
-template <typename T>
-struct Game {
-    int N[4], stride[4], bdry[4];
-    int cells;
-    T half_inv_dx[4];
-    T v_ego, v_obs;
-    T clip_lo, clip_hi;
-    int restrict_update;
-};
-
 /// Bits of the per-state wall byte: kWall for a masked state, and
 /// kNearWall << d if a masked state lies within three steps along axis d.
 enum WallBits : unsigned char { kWall = 1, kNearWall = 2 };
 
 /// Index p of a periodic axis with N points; p is at most three points outside.
-__device__ __forceinline__ int wrapIndex(int p, int N) {
+HJB_HD int wrapIndex(int p, int N) {
     if (N < 3) return ((p % N) + N) % N;
     return p < 0 ? p + N : (p >= N ? p - N : p);
-}
-
-template <typename T>
-__device__ __forceinline__ void unflatten(const Game<T>& g, int idx, int i[4]) {
-    i[0] = idx / g.stride[0]; idx -= i[0] * g.stride[0];
-    i[1] = idx / g.stride[1]; idx -= i[1] * g.stride[1];
-    i[2] = idx / g.stride[2];
-    i[3] = idx - i[2] * g.stride[2];
 }
 
 /// Sets the kNearWall bits. Works in place: other threads read only the kWall
 /// bit of this byte, which does not change.
 template <typename T>
-__global__ void mark_near_walls_kernel(Game<T> g, unsigned char* wall) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= g.cells) return;
-    int i[4];
-    unflatten(g, idx, i);
+__global__ void mark_near_walls_kernel(GridView<T, 4> g, unsigned char* wall) {
+    Cell<4> c;
+    if (!threadCell(g, c)) return;
+    const int idx = c.idx, *i = c.i;
     int bits = wall[idx] & kWall;
     for (int d = 0; d < 4; ++d) {
         for (int k = -3; k <= 3; ++k) {
@@ -93,8 +68,8 @@ __global__ void mark_near_walls_kernel(Game<T> g, unsigned char* wall) {
 /// masked state, beyond which it repeats the last free value, or the edge of the
 /// grid, beyond which it follows the boundary rule of the axis.
 template <typename T>
-__device__ __forceinline__ void fetch7_walled(const T* __restrict__ V, const unsigned char* __restrict__ wall,
-                                              int idxc, int N, int base, int stride, int bdry, T f[7]) {
+HJB_HD void fetch7_walled(const T* __restrict__ V, const unsigned char* __restrict__ wall,
+                          int idxc, int N, int base, int stride, int bdry, T f[7]) {
     f[3] = V[base + idxc * stride];
     for (int side = -1; side <= 1; side += 2) {
         T last = f[3], slope = T(0);
@@ -108,7 +83,7 @@ __device__ __forceinline__ void fetch7_walled(const T* __restrict__ V, const uns
                     // `last` is the outermost value. The slope towards it comes
                     // from the point before, unless that is inside a wall.
                     const int inner = at - 2 * side * stride;
-                    if (!(wall[inner] & kWall)) slope = ghost_slope(last, V[inner], bdry);
+                    if (!(wall[inner] & kWall)) slope = ghost_slope<T, kContinued>(last, V[inner], bdry);
                     beyond = 1;
                 } else if (wall[at] & kWall) {
                     beyond = 1;
@@ -123,39 +98,31 @@ __device__ __forceinline__ void fetch7_walled(const T* __restrict__ V, const uns
     }
 }
 
-template <typename T, int STAGE, bool WALLS>
-__global__ void pursuit_evasion_stage_kernel(
-    Game<T> g, const T* __restrict__ src, const T* vold, T* out,
-    const unsigned char* __restrict__ wall, const T* __restrict__ ego_speed,
-    double* ttr, T dt, double t_now)
-{
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= g.cells) return;
-    // Masked states keep V0. The buffers of stages 1 and 2 stay unset there,
-    // which is safe because nothing reads them.
-    const int bits = WALLS ? wall[idx] : 0;
-    if (bits & kWall) return;
+/// The game as a system. Masked states keep V0; the buffers of stages 1 and 2 stay
+/// unset there, which is safe because nothing reads them.
+template <typename T, bool WALLS>
+struct PursuitEvasion : SystemDefaults<T, 4, kContinued> {
+    T v_ego, v_obs;
+    T clip_lo, clip_hi;
+    const unsigned char* wall;
+    const T* ego_speed;
 
-    int i[4];
-    unflatten(g, idx, i);
-    T dc[4], hj[4];   // central average and half jump of the one-sided derivatives
-#pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        const int base = idx - i[d] * g.stride[d];
-        T f[7];
-        if (WALLS && (bits & (kNearWall << d)))
-            fetch7_walled<T>(src, wall, i[d], g.N[d], base, g.stride[d], g.bdry[d], f);
+    HJB_HD bool active(const Cell<4>& c) const { return !WALLS || !(wall[c.idx] & kWall); }
+
+    template <int d>
+    HJB_HD void fetch(const GridView<T, 4>& g, const Cell<4>& c, const T* __restrict__ V, T f[7]) const {
+        const int stride = g.template step<d>(), base = c.idx - c.i[d] * stride;
+        if (WALLS && (wall[c.idx] & (kNearWall << d)))
+            fetch7_walled<T>(V, wall, c.i[d], g.N[d], base, stride, g.bdry[d], f);
         else
-            fetch7<T>(src, i[d], g.N[d], base, g.stride[d], g.bdry[d], f);
-        weno5_pair<T>(f, g.half_inv_dx[d], dc[d], hj[d]);
+            fetch7<T, kContinued>(V, c.i[d], g.N[d], base, stride, g.bdry[d], f);
     }
 
-    const T v_ego = ego_speed ? ego_speed[i[0] * g.N[1] + i[1]] : g.v_ego;
-    T rhs;
-    if (kGlobalLaxFriedrichs) {
-        rhs = -v_ego * sqrt(dc[0] * dc[0] + dc[1] * dc[1]) + g.v_obs * sqrt(dc[2] * dc[2] + dc[3] * dc[3])
-            + v_ego * (hj[0] + hj[1]) + g.v_obs * (hj[2] + hj[3]);
-    } else {
+    HJB_HD T rhs(const GridView<T, 4>& g, const Cell<4>& c, T, const T dc[4], const T hj[4]) const {
+        const T v = ego_speed ? ego_speed[c.i[0] * g.N[1] + c.i[1]] : v_ego;
+        if (kGlobalLaxFriedrichs)
+            return -v * sqrt(dc[0] * dc[0] + dc[1] * dc[1]) + v_obs * sqrt(dc[2] * dc[2] + dc[3] * dc[3])
+                 + v * (hj[0] + hj[1]) + v_obs * (hj[2] + hj[3]);
         // Godunov flux: the exact Riemann solution for this Hamiltonian, so it
         // needs no dissipation coefficient. The pursuer uses only slopes that
         // lead down from this state and the evader only those that lead up:
@@ -164,25 +131,22 @@ __global__ void pursuit_evasion_stage_kernel(
         // Written with comparisons because fmax(NaN, 0) is 0, which would hide
         // an overflow in the stencil.
         T p[4];
-#pragma unroll
+        HJB_UNROLL
         for (int d = 0; d < 4; ++d) {
             p[d] = d < 2 ? fabs(dc[d]) - hj[d] : fabs(dc[d]) + hj[d];
             if (p[d] < T(0)) p[d] = T(0);
         }
-        rhs = -v_ego * sqrt(p[0] * p[0] + p[1] * p[1]) + g.v_obs * sqrt(p[2] * p[2] + p[3] * p[3]);
+        return -v * sqrt(p[0] * p[0] + p[1] * p[1]) + v_obs * sqrt(p[2] * p[2] + p[3] * p[3]);
     }
 
-    T v = src[idx] + dt * rhs;
-    if (STAGE == 2) v = T(0.75) * vold[idx] + T(0.25) * v;
-    if (STAGE == 3) v = T(1.0 / 3.0) * vold[idx] + T(2.0 / 3.0) * v;
-    if (isfinite(v)) {   // NaN and infinity stay visible in the result
-        if (v < g.clip_lo) v = g.clip_lo;
-        if (v > g.clip_hi) v = g.clip_hi;
+    HJB_HD T limit(T v) const {
+        if (isfinite(v)) {   // NaN and infinity stay visible in the result
+            if (v < clip_lo) v = clip_lo;
+            if (v > clip_hi) v = clip_hi;
+        }
+        return v;
     }
-    if (STAGE == 3)
-        v = finish_step<T>(idx, v, vold[idx], double(dt), nullptr, nullptr, ttr, g.restrict_update, t_now);
-    out[idx] = v;
-}
+};
 
 /// wall_mask as bytes, 1 for a wall. Empty if there is no mask.
 std::vector<unsigned char> wallBytes(const detail::Validator& check, const std::vector<double>& mask, int cells) {
@@ -246,35 +210,23 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
     }
     const double margin = v0_max - v0_min;
 
-    Game<T> g;
-    g.cells = cells;
     double wavespeed = 0.0;
-    for (int d = 3; d >= 0; --d) {
-        g.N[d] = grid.N[d];
-        g.stride[d] = d == 3 ? 1 : g.stride[d + 1] * g.N[d + 1];
-        g.bdry[d] = boundaryCode(grid.bdry[d]);
-        g.half_inv_dx[d] = T(0.5 / grid.dx[d]);
-        wavespeed += (d < 2 ? v_ego : v_obs) / grid.dx[d];
-    }
-    g.v_ego = T(v_ego);
-    g.v_obs = T(v_obs);
-    g.clip_lo = T(std::min(opts.value_clip_lo, v0_min - margin));
-    g.clip_hi = T(std::max(opts.value_clip_hi, v0_max + margin));
-    g.restrict_update = opts.restrictUpdate ? 1 : 0;
+    for (int d = 3; d >= 0; --d) wavespeed += (d < 2 ? v_ego : v_obs) / grid.dx[d];
     const double dt_max = check.timeStep(opts, wavespeed);
+    const GridView<T, 4> g = gridView<T, 4>(grid);
 
     Session s;
-    T* v  = s.upload<T>(initial_data.data(), cells);
+    T* v = s.upload<T>(initial_data.data(), cells);
     T* y1 = s.alloc<T>(cells);
     T* y2 = s.alloc<T>(cells);
     const T* ego_speed = s.uploadOptional<T>(speeds);
     double* ttr = opts.computeTTR ? s.alloc<double>(cells) : nullptr;
     s.initState<T>(v, ttr, nullptr, nullptr, cells);
-    const int blocks = blocksFor(cells, kBlock4D);
     unsigned char* wall = nullptr;
     if (!walls.empty()) {
         wall = s.uploadRaw(walls.data(), walls.size());
-        mark_near_walls_kernel<T><<<blocks, kBlock4D, 0, s.stream()>>>(g, wall);
+        const LaunchShape shape = launchShape(g);
+        mark_near_walls_kernel<T><<<shape.blocks, shape.block, 0, s.stream()>>>(g, wall);
         s.launched("mark_near_walls_kernel");
     }
 
@@ -284,23 +236,23 @@ SolveResult solve(const Grid& grid, const ArrayND& initial_data, const SolveOpti
         if (wall) std::printf("  walls: %lld states\n", (long long)std::count(walls.begin(), walls.end(), kWall));
     }
 
-    auto launch = [&](auto kernel, const T* src, T* out, double t, double dt) {
-        kernel<<<blocks, kBlock4D, 0, s.stream()>>>(g, src, v, out, wall, ego_speed, ttr, T(dt), t);
-    };
     int steps = 0;
     SolveResult r;
-    r.final_time = integrate(s, opts.tMax, dt_max, "pursuit_evasion_stage_kernel", [&](double t, double dt) {
-        if (wall) {
-            launch(pursuit_evasion_stage_kernel<T, 1, true>, v, y1, t, dt);
-            launch(pursuit_evasion_stage_kernel<T, 2, true>, y1, y2, t, dt);
-            launch(pursuit_evasion_stage_kernel<T, 3, true>, y2, v, t, dt);
-        } else {
-            launch(pursuit_evasion_stage_kernel<T, 1, false>, v, y1, t, dt);
-            launch(pursuit_evasion_stage_kernel<T, 2, false>, y1, y2, t, dt);
-            launch(pursuit_evasion_stage_kernel<T, 3, false>, y2, v, t, dt);
-        }
-        if (++steps % 50 == 0 && opts.verbose) std::printf("  step %d, t = %.3f of %.3f\n", steps, t + dt, opts.tMax);
-    });
+    const auto run = [&](auto system) {
+        system.v_ego = T(v_ego);
+        system.v_obs = T(v_obs);
+        system.clip_lo = T(std::min(opts.value_clip_lo, v0_min - margin));
+        system.clip_hi = T(std::max(opts.value_clip_hi, v0_max + margin));
+        system.wall = wall;
+        system.ego_speed = ego_speed;
+        const T* none = nullptr;
+        r.final_time = timeLoop(s, g, system, 5, opts, dt_max, v, y1, y2, none, none, ttr, false, [&](double t, double dt) {
+            if (++steps % 50 == 0 && opts.verbose)
+                std::printf("  step %d, t = %.3f of %.3f\n", steps, t + dt, opts.tMax);
+        });
+    };
+    if (wall) run(PursuitEvasion<T, true>());
+    else      run(PursuitEvasion<T, false>());
     s.downloadValue<T>(r.final_data.hostVec(), v, cells);
     if (ttr) s.download<double>(r.ttr.hostVec(), ttr, cells);
     if (opts.verbose) std::printf("  done: %d steps\n", steps);

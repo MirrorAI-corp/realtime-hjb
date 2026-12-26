@@ -25,9 +25,13 @@ void failCudaCall(long n);
 /// come to that call yet.
 const char* failedCudaCall();
 
-/// Allocations and streams that exist now, of all threads together.
+/// Allocations, streams and libraries of run-time kernels that exist now, of all threads together.
 long liveAllocations();
 long liveStreams();
+long liveLibraries();
+
+/// Allocations and loaded libraries since the program started, of all threads together.
+long allocationsEver();
 
 /// Copies and kernel launches on the default stream, of all threads together.
 long defaultStreamUses();
